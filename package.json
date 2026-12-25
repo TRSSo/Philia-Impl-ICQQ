@@ -9,7 +9,8 @@
     "lint": "biome check --write src",
     "compile": "node -e \"fs.rmSync('lib',{recursive:true,force:true})\" && tsc",
     "minify": "minify lib",
-    "build": "pnpm lint && { pnpm compile; pnpm minify; }"
+    "build": "pnpm lint && pnpm compile && pnpm minify",
+    "test": "node --test test/icqq.test.js"
   },
   "dependencies": {
     "icqq": "*",

@@ -1,57 +1,63 @@
-name: Build and Publish TypeDoc
+name: Deploy TypeDoc to Pages
 
 on:
   push:
-    branches:
-      - main
-      - dev
+    branches: ["main"]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
 
 jobs:
-  build:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
-    # 1. 检出主仓库代码
-    - name: Checkout repository
-      uses: actions/checkout@v5
-      with:
-        repository: TRSSo/Philia
-        ref: lib
+      - name: Checkout Philia host workspace
+        uses: actions/checkout@v7
+        with:
+          repository: TRSSo/Philia
+          ref: lib
+          persist-credentials: false
 
-    # 2. 检出代码
-    - name: Checkout repository
-      uses: actions/checkout@v5
-      with:
-        path: plugin/example
-        fetch-depth: 0  # 获取所有历史记录（用于分支操作）
+      - name: Checkout Philia-Impl-ICQQ
+        uses: actions/checkout@v7
+        with:
+          path: plugin/Philia-Impl-ICQQ
+          persist-credentials: false
 
-    # 3. 安装 pnpm
-    - name: Setup pnpm
-      uses: pnpm/action-setup@v4
-      with:
-        version: latest
-        run_install: true
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
 
-    # 4. 生成文档
-    - name: Build project
-      run: |
-        cd plugin/example
-        pnpx typedoc --entryPointStrategy Expand --skipErrorChecking src --out temp
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: latest
+          run_install: true
 
-    # 5. 推送到 docs 分支
-    - name: Push to docs branch
-      if: github.ref == 'refs/heads/main'
-      run: |
-        cd plugin/example
-        git config --global user.name 'GitHub Actions Bot'
-        git config --global user.email 'actions@users.noreply.github.com'
-        git checkout docs || git checkout --orphan docs
-        cd temp
-        mv ../.git .
-        git add .
-        if git commit -m "$(git log -1 --pretty=%B main)"; then
-          git push origin docs -f
-        fi
+      - name: Build TypeDoc
+        run: |
+          cd plugin/Philia-Impl-ICQQ
+          pnpx typedoc --entryPointStrategy Expand --skipErrorChecking src --out temp
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: plugin/Philia-Impl-ICQQ/temp
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

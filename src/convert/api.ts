@@ -6,7 +6,7 @@ import * as MessageConverter from "./message.js"
 
 function throwBool(name = "操作") {
   return (b: boolean) => {
-    if (b === false) throw Error(`$${name}失败`)
+    if (b === false) throw Error(`${name}失败`)
   }
 }
 
@@ -455,16 +455,18 @@ export default class ICQQtoPhilia implements IAPI {
     return this.impl.client.reportReaded(id)
   }
   setMessageRate({ id, times }: API.Req<"setMessageRate">) {
-    return this.impl.client
-      .pickGroup(+id)
-      .setMessageRateLimit(times)
-      .then(throwBool("设置消息频率"))
+    const group = this.impl.client.pickGroup(+id) as icqq.Group & {
+      setMessageRateLimit?: (times: number) => Promise<boolean>
+    }
+    if (!group.setMessageRateLimit) throw Error("当前 ICQQ 版本不支持设置消息频率")
+    return group.setMessageRateLimit(times).then(throwBool("设置消息频率"))
   }
   setGroupJoinType({ id, type, question, answer }: API.Req<"setGroupJoinType">) {
-    return (
-      this.impl.client.pickGroup(+id).setGroupJoinType(type, question, answer)
-        .then as Promise<boolean>["then"]
-    )(throwBool("设置入群方式"))
+    const group = this.impl.client.pickGroup(+id) as icqq.Group & {
+      setGroupJoinType?: (type: unknown, question?: string, answer?: string) => Promise<boolean>
+    }
+    if (!group.setGroupJoinType) throw Error("当前 ICQQ 版本不支持设置入群方式")
+    return group.setGroupJoinType(type, question, answer).then(throwBool("设置入群方式"))
   }
   getGroupAtAllRemainder({ id }: API.Req<"getGroupAtAllRemainder">) {
     return this.impl.client.pickGroup(+id).getAtAllRemainder()
@@ -489,16 +491,20 @@ export default class ICQQtoPhilia implements IAPI {
   }
   async setReaction(data: API.Req<"setReaction">) {
     if (data.type === "message") await this._getReactionType(data)
-    if (data.type === "group")
-      return this.impl.client
-        .pickGroup(+data.id)
-        .setReaction(data.seq!, data.eid, data.etype) as unknown as void
+    if (data.type === "group") {
+      const group = this.impl.client.pickGroup(+data.id) as icqq.Group & {
+        setReaction?: (seq: number, eid: string, etype?: unknown) => Promise<unknown>
+      }
+      return group.setReaction?.(data.seq!, data.eid, data.etype) as unknown as void
+    }
   }
   async delReaction(data: API.Req<"delReaction">) {
     if (data.type === "message") await this._getReactionType(data)
-    if (data.type === "group")
-      return this.impl.client
-        .pickGroup(+data.id)
-        .delReaction(data.seq!, data.eid, data.etype) as unknown as void
+    if (data.type === "group") {
+      const group = this.impl.client.pickGroup(+data.id) as icqq.Group & {
+        delReaction?: (seq: number, eid: string, etype?: unknown) => Promise<unknown>
+      }
+      return group.delReaction?.(data.seq!, data.eid, data.etype) as unknown as void
+    }
   }
 }

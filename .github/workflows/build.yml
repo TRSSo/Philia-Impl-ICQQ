@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - dev
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -14,54 +15,55 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-    # 1. 检出主仓库代码
-    - name: Checkout repository
-      uses: actions/checkout@v5
-      with:
-        repository: TRSSo/Philia
+      - name: Checkout Philia host workspace
+        uses: actions/checkout@v7
+        with:
+          repository: TRSSo/Philia
 
-    # 2. 检出代码
-    - name: Checkout repository
-      uses: actions/checkout@v5
-      with:
-        path: plugin/example
-        fetch-depth: 0  # 获取所有历史记录（用于分支操作）
+      - name: Checkout Philia-Impl-ICQQ
+        uses: actions/checkout@v7
+        with:
+          path: plugin/Philia-Impl-ICQQ
+          fetch-depth: 0
 
-    # 3. 安装 pnpm
-    - name: Setup pnpm
-      uses: pnpm/action-setup@v4
-      with:
-        version: latest
-        run_install: true
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
 
-    # 4. 编译 TypeScript
-    - name: Build project
-      run: |
-        pnpm run build
-        cd plugin/example
-        pnpm run build
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: latest
+          run_install: true
 
-    # 5. 准备发布内容
-    - name: Prepare lib branch
-      run: |
-        cd plugin/example
-        pnpm pkg delete devDependencies
-        mkdir -p temp
-        mv lib LICENSE package.json README.md temp
-        sed '/\/lib/d' .gitignore > temp/.gitignore
+      - name: Build and test
+        run: |
+          pnpm run build
+          cd plugin/Philia-Impl-ICQQ
+          pnpm run build
+          pnpm test
 
-    # 6. 推送到 lib 分支
-    - name: Push to lib branch
-      if: github.ref == 'refs/heads/main'
-      run: |
-        cd plugin/example
-        git config --global user.name 'GitHub Actions Bot'
-        git config --global user.email 'actions@users.noreply.github.com'
-        git reset --hard
-        git checkout lib || git checkout --orphan lib
-        cd temp
-        mv ../.git .
-        git add .
-        if git commit -m "$(git log -1 --pretty=%B main)"; then
-          git push origin lib -f
-        fi
+      - name: Prepare lib branch
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          cd plugin/Philia-Impl-ICQQ
+          pnpm pkg delete devDependencies
+          mkdir -p temp
+          mv lib LICENSE package.json README.md temp
+          sed '/\/lib/d' .gitignore > temp/.gitignore
+
+      - name: Push to lib branch
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          cd plugin/Philia-Impl-ICQQ
+          git config --global user.name 'GitHub Actions Bot'
+          git config --global user.email 'actions@users.noreply.github.com'
+          git reset --hard
+          git checkout lib || git checkout --orphan lib
+          cd temp
+          mv ../.git .
+          git add .
+          if git commit -m "$(git log -1 --pretty=%B main)"; then
+            git push origin lib -f
+          fi
