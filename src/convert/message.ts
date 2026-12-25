@@ -15,8 +15,9 @@ export type MessageBase =
   | icqqMsg.VideoElem
   | icqqMsg.MarkdownElem
   | icqqMsg.ButtonElem
-export type MessageExtend = Exclude<icqqMsg.MessageElem, MessageBase>
-export const ExtendArray: MessageExtend["type"][] = [
+export type MessageExtend =
+  Exclude<icqqMsg.MessageElem, MessageBase> | { type: string; [key: string]: unknown }
+export const ExtendArray: string[] = [
   "face",
   "sface",
   "bface",
@@ -109,7 +110,7 @@ export class ICQQtoPhilia {
     this.after.push({ type: "mention", data: "user", id, name: text })
   }
 
-  async file(ms: icqqMsg.FileElem) {
+  async file(ms: icqqMsg.FileElem & { file?: string }) {
     this.after.push({
       raw: ms as unknown as undefined,
       type: "file",
@@ -132,7 +133,7 @@ export class ICQQtoPhilia {
     this.summary += `[图片: ${ms.md5}]`
   }
 
-  async record(ms: icqqMsg.PttElem) {
+  async record(ms: icqqMsg.PttElem & { fid?: string }) {
     this.after.push({
       raw: ms as unknown as undefined,
       type: "voice",
@@ -282,7 +283,7 @@ export class PhiliaToICQQ {
     const extend = ms.extend.replace("ICQQ.", "") as MessageExtend["type"]
     if (ExtendArray.includes(extend)) {
       this.after.push(ms.data as icqq.MessageElem)
-      this.summary += `[${(ms.data as icqq.MessageElem).type}: ${ms.data}]`
+      this.summary += `[${(ms.data as { type: string }).type}: ${ms.data}]`
     }
   }
 
