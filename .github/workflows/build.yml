@@ -4,27 +4,34 @@ on:
   push:
     branches:
       - main
-      - dev
   pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - name: Checkout Philia host workspace
+      - name: Checkout host repository
         uses: actions/checkout@v7
         with:
           repository: TRSSo/Philia
+          persist-credentials: false
 
-      - name: Checkout Philia-Impl-ICQQ
+      - name: Checkout plugin repository
         uses: actions/checkout@v7
         with:
           path: plugin/Philia-Impl-ICQQ
-          fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -33,37 +40,70 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
+        timeout-minutes: 5
         with:
           version: latest
           run_install: true
 
       - name: Build and test
+        timeout-minutes: 4
         run: |
           pnpm run build
-          cd plugin/Philia-Impl-ICQQ
-          pnpm run build
-          pnpm test
+          pnpm --dir plugin/Philia-Impl-ICQQ run build
+          pnpm --dir plugin/Philia-Impl-ICQQ test
 
-      - name: Prepare lib branch
+      - name: Package library
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        working-directory: plugin/Philia-Impl-ICQQ
         run: |
-          cd plugin/Philia-Impl-ICQQ
           pnpm pkg delete devDependencies
-          mkdir -p temp
-          mv lib LICENSE package.json README.md temp
+          mkdir temp
+          cp -a lib LICENSE package.json README.md temp
           sed '/\/lib/d' .gitignore > temp/.gitignore
+          tar -C temp -cf "$RUNNER_TEMP/lib.tar" .
+
+      - name: Upload library
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: library
+          path: ${{ runner.temp }}/lib.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download library
+        uses: actions/download-artifact@v8
+        with:
+          name: library
+          path: ${{ runner.temp }}
 
       - name: Push to lib branch
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: |
-          cd plugin/Philia-Impl-ICQQ
-          git config --global user.name 'GitHub Actions Bot'
-          git config --global user.email 'actions@users.noreply.github.com'
-          git reset --hard
-          git checkout lib || git checkout --orphan lib
-          cd temp
-          mv ../.git .
-          git add .
-          if git commit -m "$(git log -1 --pretty=%B main)"; then
-            git push origin lib -f
+          git config user.name 'GitHub Actions Bot'
+          git config user.email 'actions@users.noreply.github.com'
+          git log -1 --format=%B "$GITHUB_SHA" > "$RUNNER_TEMP/lib-commit-message"
+          if git show-ref --verify --quiet refs/remotes/origin/lib; then
+            git switch -c lib --track origin/lib
+            git rm -r --ignore-unmatch .
+          else
+            git switch --orphan lib
+          fi
+          tar -xf "$RUNNER_TEMP/lib.tar"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -F "$RUNNER_TEMP/lib-commit-message"
+            git push origin HEAD:lib
           fi
