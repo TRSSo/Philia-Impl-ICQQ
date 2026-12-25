@@ -30,6 +30,8 @@ export default class ICQQtoPhilia implements EventMap {
   /** 可在测试中调小轮询间隔与最大轮询次数 */
   pollIntervalMs = 3000
   maxQrPolls = 80
+  reloginAttempt = 0
+  private reloginTimer?: NodeJS.Timeout
   private activeLoginNotices = new Set<string>()
   private qrPollAbort?: AbortController
 
@@ -41,6 +43,13 @@ export default class ICQQtoPhilia implements EventMap {
   private trackLoginNotice(id: string | undefined): string | undefined {
     if (id) this.activeLoginNotices.add(id)
     return id
+  }
+
+  clearReloginTimer() {
+    if (this.reloginTimer) {
+      clearTimeout(this.reloginTimer)
+      this.reloginTimer = undefined
+    }
   }
 
   clearLoginNotices(reason = "登录流程已结束") {
@@ -55,7 +64,14 @@ export default class ICQQtoPhilia implements EventMap {
   }
 
   dispose(reason = "实例已停止") {
+    this.clearReloginTimer()
     this.clearLoginNotices(reason)
+  }
+
+  private isTerminalOffline(message: string): boolean {
+    return /下线|踢|异地|其他设备|密码|冻结|封禁|安全|风控|限制|登录失效|kick|frozen|banned|password|security|restrict/i.test(
+      message,
+    )
   }
 
   private triggerRelogin() {
@@ -285,6 +301,36 @@ export default class ICQQtoPhilia implements EventMap {
     )
   }
 
+  private publishManualSliderFallback(event: EventParam<"system.login.slider">, reason: string) {
+    this.trackLoginNotice(
+      this.impl.manager?.notice.publish({
+        name: "QQ 滑动验证码（手动回退）",
+        desc: `滑动验证辅助服务不可用（${reason}），已自动切换为手动验证。请打开下方链接完成滑块后粘贴 ticket 提交。`,
+        kind: "captcha",
+        priority: "urgent",
+        input: true,
+        dismissible: false,
+        retryOnError: true,
+        maxAttempts: 5,
+        payload: {
+          kind: "captcha",
+          url: event.url,
+          ticketLabel: "滑块验证 Ticket",
+          instructions:
+            "新标签页打开上方链接 -> F12 打开 Network -> 完成滑块 -> 在 cap_union_new_verify 响应中复制 ticket 字符串。",
+          allowIframe: false,
+          submitLabel: "提交验证",
+        },
+        handle: async (msg: string) => {
+          const trimmed = (msg ?? "").trim()
+          if (!trimmed) throw Error("滑块验证 Ticket 不能为空")
+          await this.impl.client.submitSlider(trimmed)
+          return "滑动验证信息已提交"
+        },
+      }),
+    )
+  }
+
   async handleLoginSlider(event: EventParam<"system.login.slider">, msg: string) {
     if (msg !== "1" && msg !== "2") {
       return this.impl.client.submitSlider(msg)
@@ -294,31 +340,79 @@ export default class ICQQtoPhilia implements EventMap {
       throw Error("未配置滑动验证代理地址")
     }
 
-    const fnc = {} as { ticket: () => string | Promise<string>; close?: () => void }
-    switch (msg) {
-      case "1": {
-        const ws = new WebSocket(sliderUrl)
-        const wsSend = (data: object) => {
-          this.impl.logger.debug(`发送 ${sliderUrl}`, data)
-          ws.send(JSON.stringify(data))
+    const fnc = {} as {
+      ticket: () => string | Promise<string>
+      close?: () => void
+    }
+    try {
+      switch (msg) {
+        case "1": {
+          const ws = new WebSocket(sliderUrl)
+          const wsSend = (data: object) => {
+            this.impl.logger.debug(`发送 ${sliderUrl}`, data)
+            ws.send(JSON.stringify(data))
+          }
+          let ticket: string | Error
+          fnc.ticket = () => {
+            if (ticket instanceof Error) throw ticket
+            return ticket
+          }
+          fnc.close = ws.close.bind(ws)
+          ws.onclose = () => {
+            this.impl.logger.debug(`连接关闭 ${sliderUrl}`)
+            ticket ??= Error(`连接关闭 ${sliderUrl}`)
+          }
+          ws.onerror = error => {
+            this.impl.logger.debug(`连接错误 ${sliderUrl}`, error)
+            ticket ??= Error(`连接错误 ${sliderUrl}`, { cause: error })
+            fnc.close?.()
+          }
+          ws.onopen = () => {
+            wsSend({ type: "register", payload: { url: event.url } })
+            this.trackLoginNotice(
+              this.impl.manager?.notice.publish({
+                name: "滑动验证代理地址",
+                desc: `请在浏览器访问滑动验证代理完成验证：${String(sliderUrl)}`,
+                kind: "info",
+                payload: { kind: "info", level: "info" },
+              }),
+            )
+          }
+          ws.onmessage = async wsMsg => {
+            try {
+              const data = JSON.parse(String(wsMsg.data))
+              this.impl.logger.debug([`收到 ${data.payload?.ticket}`, data])
+              switch (data.type) {
+                case "ticket":
+                  ticket = data.payload.ticket
+                  fnc.close?.()
+                  break
+                case "handle": {
+                  const { url, ...opts } = data.payload
+                  const req = await fetch(url, opts)
+                  data.payload = {
+                    result: Buffer.from(await req.arrayBuffer()).toString("base64"),
+                    headers: Object.fromEntries(req.headers.entries()),
+                  }
+                  wsSend(data)
+                  break
+                }
+                default:
+                  this.impl.logger.info(data)
+              }
+            } catch (err) {
+              this.impl.logger.error(err)
+            }
+          }
+          break
         }
-        let ticket: string | Error
-        fnc.ticket = () => {
-          if (ticket instanceof Error) throw ticket
-          return ticket
-        }
-        fnc.close = ws.close.bind(ws)
-        ws.onclose = () => {
-          this.impl.logger.debug(`连接关闭 ${sliderUrl}`)
-          ticket ??= Error(`连接关闭 ${sliderUrl}`)
-        }
-        ws.onerror = error => {
-          this.impl.logger.debug(`连接错误 ${sliderUrl}`, error)
-          ticket ??= Error(`连接错误 ${sliderUrl}`, { cause: error })
-          fnc.close?.()
-        }
-        ws.onopen = () => {
-          wsSend({ type: "register", payload: { url: event.url } })
+        case "2": {
+          const res = await this.impl.fetchFn(sliderUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: event.url }),
+          })
+          if (!res.ok) throw Error(`HTTP ${res.status}`)
           this.trackLoginNotice(
             this.impl.manager?.notice.publish({
               name: "滑动验证代理地址",
@@ -327,65 +421,21 @@ export default class ICQQtoPhilia implements EventMap {
               payload: { kind: "info", level: "info" },
             }),
           )
-        }
-        ws.onmessage = async wsMsg => {
-          try {
-            const data = JSON.parse(String(wsMsg.data))
-            this.impl.logger.debug([`收到 ${data.payload?.ticket}`, data])
-            switch (data.type) {
-              case "ticket":
-                ticket = data.payload.ticket
-                fnc.close?.()
-                break
-              case "handle": {
-                const { url, ...opts } = data.payload
-                const req = await fetch(url, opts)
-                data.payload = {
-                  result: Buffer.from(await req.arrayBuffer()).toString("base64"),
-                  headers: Object.fromEntries(req.headers.entries()),
-                }
-                wsSend(data)
-                break
-              }
-              default:
-                this.impl.logger.info(data)
-            }
-          } catch (err) {
-            this.impl.logger.error(err)
+
+          fnc.ticket = async () => {
+            const pollRes = await (
+              await this.impl.fetchFn(sliderUrl, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ submit: this.impl.config.uin }),
+              })
+            ).json()
+            return pollRes.data?.ticket
           }
+          break
         }
-        break
       }
-      case "2": {
-        await fetch(sliderUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url: event.url }),
-        })
-        this.trackLoginNotice(
-          this.impl.manager?.notice.publish({
-            name: "滑动验证代理地址",
-            desc: `请在浏览器访问滑动验证代理完成验证：${String(sliderUrl)}`,
-            kind: "info",
-            payload: { kind: "info", level: "info" },
-          }),
-        )
 
-        fnc.ticket = async () => {
-          const res = await (
-            await fetch(sliderUrl, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ submit: this.impl.config.uin }),
-            })
-          ).json()
-          return res.data?.ticket
-        }
-        break
-      }
-    }
-
-    try {
       for (let i = 0; i < 60; i++) {
         await delay(this.pollIntervalMs)
         const ticket = await fnc.ticket()
@@ -394,23 +444,11 @@ export default class ICQQtoPhilia implements EventMap {
     } catch (err) {
       this.impl.logger.error(err)
       fnc.close?.()
-      this.impl.manager?.notice.publish({
-        name: "登录错误",
-        desc: `滑动验证服务错误: ${(err as Error)?.message ?? String(err)}`,
-        kind: "info",
-        priority: "urgent",
-        payload: { kind: "info", level: "error" },
-      })
+      this.publishManualSliderFallback(event, (err as Error)?.message ?? String(err))
       return
     }
     fnc.close?.()
-    this.impl.manager?.notice.publish({
-      name: "登录错误",
-      desc: "滑动验证等待超时，请重新触发登录",
-      kind: "info",
-      priority: "urgent",
-      payload: { kind: "info", level: "error" },
-    })
+    this.publishManualSliderFallback(event, "等待超时")
   }
 
   "system.login.device"(event: EventParam<"system.login.device">) {
@@ -483,17 +521,43 @@ ${event.url}`,
 
   "system.offline"(event: EventParam<"system.offline">) {
     this.clearLoginNotices("账号已下线")
+    this.clearReloginTimer()
+    const message = event?.message || "账号已下线"
+    const terminal = this.isTerminalOffline(message)
+    const maxRetries = this.impl.config.relogin_max_retries ?? 5
+    const baseDelayMs = this.impl.config.relogin_base_delay_ms ?? 2000
+
+    if (terminal || maxRetries <= 0 || this.reloginAttempt >= maxRetries) {
+      this.impl.manager?.notice.publish({
+        name: terminal ? "账号下线（已停止重连）" : "账号下线（重连次数已耗尽）",
+        desc: message,
+        kind: "info",
+        priority: "urgent",
+        payload: { kind: "info", level: terminal ? "warn" : "error" },
+      })
+      return this.impl.philia.stop()
+    }
+
+    this.reloginAttempt += 1
+    const backoffMs = Math.min(60_000, baseDelayMs * 2 ** (this.reloginAttempt - 1))
     this.impl.manager?.notice.publish({
-      name: "账号下线",
-      desc: event?.message || "账号已下线",
+      name: "账号临时掉线（正在重连）",
+      desc: `${message}；将在 ${backoffMs}ms 后执行第 ${this.reloginAttempt}/${maxRetries} 次重连。`,
       kind: "info",
-      priority: "urgent",
+      priority: "normal",
       payload: { kind: "info", level: "warn" },
     })
-    return this.impl.philia.stop()
+    this.reloginTimer = setTimeout(() => {
+      this.reloginTimer = undefined
+      void this.triggerRelogin()
+    }, backoffMs)
+    this.reloginTimer.unref?.()
+    return undefined
   }
 
   "system.online"() {
+    this.clearReloginTimer()
+    this.reloginAttempt = 0
     this.clearLoginNotices("账号已成功上线")
     return this.impl.philia.start()
   }
@@ -586,8 +650,12 @@ ${event.url}`,
     if (data.sub_type === "add") {
       if (data.comment) event.reason = data.comment
       if (data.inviter_id) {
-        event.target = await this.impl.handle.getUserInfo({ id: String(data.user_id) })
-        event.user = await this.impl.handle.getUserInfo({ id: String(data.inviter_id) })
+        event.target = await this.impl.handle.getUserInfo({
+          id: String(data.user_id),
+        })
+        event.user = await this.impl.handle.getUserInfo({
+          id: String(data.inviter_id),
+        })
       }
     }
 

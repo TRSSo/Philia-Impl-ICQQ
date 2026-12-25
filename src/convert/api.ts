@@ -132,7 +132,12 @@ export default class ICQQtoPhilia implements IAPI {
   async delGroup({ id, dismiss }: API.Req<"delGroup">) {
     if (!dismiss) {
       if (
-        (await this.getGroupMemberInfo({ id, uid: (await this.getSelfInfo()).id })).role === "owner"
+        (
+          await this.getGroupMemberInfo({
+            id,
+            uid: (await this.getSelfInfo()).id,
+          })
+        ).role === "owner"
       )
         return
     }
@@ -231,13 +236,54 @@ export default class ICQQtoPhilia implements IAPI {
     return this.sendMsg({
       scene,
       id,
-      data: { type: "platform", mode: "include", list: "ICQQ", data: event.message },
+      data: {
+        type: "platform",
+        mode: "include",
+        list: "ICQQ",
+        data: event.message,
+      },
     })
   }
 
-  getFile({ id }: API.Req<"getFile">) {
-    /** TODO: 获取文件 */
-    return { id } as Message.URLFile
+  async getFile({ id }: API.Req<"getFile">): Promise<Message.URLFile> {
+    const groupMatch = /^group:(\d+):(.+)$/.exec(id)
+    if (groupMatch) {
+      const [, gid, fid] = groupMatch
+      const group = this.impl.client.pickGroup(+gid)
+      const info = await group.fs.stat(fid).catch(() => undefined)
+      const url = await group.fs.download(fid).catch(() => undefined)
+      return {
+        id,
+        data: url ? "url" : "id",
+        ...(url ? { url: typeof url === "string" ? url : url.url } : {}),
+        ...(info
+          ? {
+              name: info.name,
+              fid: info.fid,
+              ...("size" in info ? { size: info.size } : {}),
+            }
+          : {}),
+      } as unknown as Message.URLFile
+    }
+
+    const userMatch = /^user:(\d+):(.+)$/.exec(id)
+    if (userMatch) {
+      const [, uid, fid] = userMatch
+      const friend = this.impl.client.pickFriend(+uid) as icqq.Friend & {
+        getFileUrl?: (fileId: string) => Promise<string>
+      }
+      const url = friend.getFileUrl
+        ? await friend.getFileUrl(fid).catch(() => undefined)
+        : undefined
+      return {
+        id,
+        fid,
+        data: url ? "url" : "id",
+        ...(url ? { url } : {}),
+      } as unknown as Message.URLFile
+    }
+
+    return { id, data: "id" } as unknown as Message.URLFile
   }
 
   async getChatHistory({ type, id, count, newer }: API.Req<"getChatHistory">) {
@@ -245,8 +291,30 @@ export default class ICQQtoPhilia implements IAPI {
     switch (type) {
       case "message":
         if (newer) {
-          // TODO: 向后获取
-        } else res = await this.impl.client.getChatHistory(id, count)
+          const anchor = await this.impl.client.getMsg(id)
+          if (anchor) {
+            const limit = Math.max(1, count ?? 20)
+            const targetSeq = (anchor.seq ?? 0) + limit
+            const list =
+              anchor.message_type === "group"
+                ? await this.impl.client
+                    .pickGroup(anchor.group_id)
+                    .getChatHistory(targetSeq, limit + 1)
+                : await this.impl.client
+                    .pickUser(anchor.sender.user_id)
+                    .getChatHistory(anchor.time + limit, limit + 1)
+            res = list
+              .filter(m =>
+                anchor.message_type === "group"
+                  ? (m.seq ?? 0) > (anchor.seq ?? 0)
+                  : m.time > anchor.time ||
+                    (m.time === anchor.time && m.message_id !== anchor.message_id),
+              )
+              .slice(0, limit)
+          }
+        } else {
+          res = await this.impl.client.getChatHistory(id, count)
+        }
         break
       case "user":
         res = await this.impl.client.pickUser(+id).getChatHistory(undefined, count)
