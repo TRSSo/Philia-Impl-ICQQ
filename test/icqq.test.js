@@ -210,3 +210,237 @@ test("Philia-Impl-ICQQ Notice v2 QR, Slider, Device Lock + SMS OTP state machine
     await proj.stop()
   }
 })
+
+test("Philia-Impl-ICQQ probes sign_api_addrs, selects fastest healthy endpoint, and warns if all fail", async t => {
+  const { dataSock, mgrSock } = await makeTempSockets(t)
+  const mock = new MockIcqqClient()
+  mock.config = {}
+
+  const proj = new Project(
+    {
+      id: "icqq-sign-probe",
+      name: "ICQQ",
+      uin: 456789,
+      sign_api_addrs: [
+        "https://sign-down.example.com/sign",
+        "https://sign-slow.example.com/sign",
+        "https://sign-fast.example.com/sign",
+      ],
+      philia: { name: "Philia", type: "Socket", role: "Server", path: dataSock },
+      manager: {
+        logger: { max_lines: 50 },
+        philia: { name: "Manager", type: "Socket", role: "Server", path: mgrSock },
+      },
+    },
+    mock,
+  )
+
+  try {
+    proj.fetchFn = async url => {
+      if (String(url).includes("down")) throw new Error("ECONNREFUSED")
+      if (String(url).includes("slow")) {
+        await new Promise(r => setTimeout(r, 40))
+        return new Response("ok", { status: 200 })
+      }
+      return new Response("ok", { status: 200 })
+    }
+    const selected = await proj.selectSignEndpoint()
+    assert.equal(selected, "https://sign-fast.example.com/sign")
+    assert.equal(proj.config.config.sign_api_addr, "https://sign-fast.example.com/sign")
+    assert.equal(mock.config.sign_api_addr, "https://sign-fast.example.com/sign")
+
+    // When all sign endpoints fail, publish a Notice v2 warning
+    proj.fetchFn = async () => new Response("err", { status: 502 })
+    const failed = await proj.selectSignEndpoint()
+    assert.equal(failed, undefined)
+    const notices = proj.manager.notice.list()
+    assert.equal(notices.length, 1)
+    assert.match(notices[0].name, /签名端点不可用/)
+  } finally {
+    await proj.stop()
+  }
+})
+
+test("Philia-Impl-ICQQ slider proxy HTTP failure falls back to manual Notice v2 ticket input", async t => {
+  const { dataSock, mgrSock } = await makeTempSockets(t)
+  const mock = new MockIcqqClient()
+  const proj = new Project(
+    {
+      id: "icqq-slider-fallback",
+      name: "ICQQ",
+      uin: 567890,
+      slider: "https://slider.example.com/captcha",
+      philia: { name: "Philia", type: "Socket", role: "Server", path: dataSock },
+      manager: {
+        logger: { max_lines: 50 },
+        philia: { name: "Manager", type: "Socket", role: "Server", path: mgrSock },
+      },
+    },
+    mock,
+  )
+  proj.event.pollIntervalMs = 10
+  proj.fetchFn = async () => new Response("proxy down", { status: 503 })
+
+  try {
+    await proj.event.handleLoginSlider({ url: "https://ssl.captcha.qq.com/test" }, "2")
+    const notices = proj.manager.notice.list()
+    assert.equal(notices.length, 1)
+    assert.equal(notices[0].kind, "captcha")
+    assert.match(notices[0].name, /手动回退/)
+
+    await proj.manager.notice.handle({ id: notices[0].id, data: "manual_ticket_999" }, {})
+    assert.ok(mock.calls.some(c => c[0] === "submitSlider" && c[1] === "manual_ticket_999"))
+  } finally {
+    await proj.stop()
+  }
+})
+
+test("Philia-Impl-ICQQ system.offline distinguishes terminal kick vs transient network backoff relogin", async t => {
+  const { dataSock, mgrSock } = await makeTempSockets(t)
+  const mock = new MockIcqqClient()
+  const proj = new Project(
+    {
+      id: "icqq-offline-relogin",
+      name: "ICQQ",
+      uin: 678901,
+      relogin_max_retries: 2,
+      relogin_base_delay_ms: 20,
+      philia: { name: "Philia", type: "Socket", role: "Server", path: dataSock },
+      manager: {
+        logger: { max_lines: 50 },
+        philia: { name: "Manager", type: "Socket", role: "Server", path: mgrSock },
+      },
+    },
+    mock,
+  )
+
+  try {
+    let stopCalls = 0
+    const origStop = proj.philia.stop.bind(proj.philia)
+    proj.philia.stop = () => {
+      stopCalls += 1
+      return origStop()
+    }
+
+    // Transient network drop triggers exponential backoff relogin without stopping philia
+    await proj.event["system.offline"]({ message: "network timeout" })
+    assert.equal(stopCalls, 0)
+    assert.equal(proj.event.reloginAttempt, 1)
+    await new Promise(r => setTimeout(r, 50))
+    assert.ok(mock.calls.some(c => c[0] === "login"))
+
+    // Reset on online
+    await proj.event["system.online"]()
+    assert.equal(proj.event.reloginAttempt, 0)
+
+    // Terminal kick event stops philia immediately without scheduling relogin
+    await proj.event["system.offline"]({ message: "账号在其他设备登录，已被踢下线" })
+    assert.equal(stopCalls, 1)
+    assert.equal(proj.event.reloginAttempt, 0)
+  } finally {
+    await proj.stop()
+  }
+})
+
+test("Philia-Impl-ICQQ getFile, forward getChatHistory, and cache_ttl_hours cleanup", async t => {
+  const { dataSock, mgrSock } = await makeTempSockets(t)
+  const { mkdir, writeFile, utimes, access } = await import("node:fs/promises")
+  const tempRoot = await mkdtemp(Path.join(tmpdir(), "philia-icqq-cache-"))
+  t.after(() => rm(tempRoot, { recursive: true, force: true }))
+
+  const mock = new MockIcqqClient()
+  mock.pickGroup = gid => ({
+    info: { group_id: gid, group_name: "TestGroup", shutup_time_whole: 0 },
+    getAvatarUrl: () => "https://example.com/g.png",
+    fs: {
+      stat: async fid => ({ fid, name: "demo.txt", size: 42 }),
+      download: async () => "https://files.example.com/demo.txt",
+    },
+    getChatHistory: async () => [
+      {
+        message_type: "group",
+        group_id: gid,
+        message_id: "m1",
+        seq: 10,
+        time: 100,
+        sender: { user_id: 1, nickname: "A" },
+        message: [{ type: "text", text: "old" }],
+      },
+      {
+        message_type: "group",
+        group_id: gid,
+        message_id: "m2",
+        seq: 11,
+        time: 101,
+        sender: { user_id: 1, nickname: "A" },
+        message: [{ type: "text", text: "new-1" }],
+      },
+    ],
+  })
+  mock.pickMember = (gid, uid) => ({
+    info: { group_id: gid, user_id: uid, nickname: "A", shutup_time: 0 },
+    getAvatarUrl: () => "https://example.com/m.png",
+  })
+  mock.getMsg = async id => ({
+    message_type: "group",
+    group_id: 12345,
+    message_id: id,
+    seq: 10,
+    time: 100,
+    sender: { user_id: 1, nickname: "A" },
+    message: [{ type: "text", text: "anchor" }],
+  })
+
+  const proj = new Project(
+    {
+      id: "icqq-file-history-cache",
+      name: "ICQQ",
+      uin: 789012,
+      cache_ttl_hours: 1,
+      philia: { name: "Philia", type: "Socket", role: "Server", path: dataSock },
+      manager: {
+        logger: { max_lines: 50 },
+        philia: { name: "Manager", type: "Socket", role: "Server", path: mgrSock },
+      },
+    },
+    mock,
+  )
+
+  try {
+    // getFile resolves group file metadata & url
+    const fileInfo = await proj.handle.getFile({ id: "group:12345:fid_abc" })
+    assert.equal(fileInfo.data, "url")
+    assert.equal(fileInfo.url, "https://files.example.com/demo.txt")
+    assert.equal(fileInfo.name, "demo.txt")
+    assert.equal(fileInfo.size, 42)
+    assert.equal(fileInfo.fid, "fid_abc")
+
+    // getChatHistory forward pagination
+    const history = await proj.handle.getChatHistory({
+      type: "message",
+      id: "m1",
+      count: 5,
+      newer: true,
+    })
+    assert.equal(history.length, 1)
+    assert.equal(history[0].id, "m2")
+
+    // cache_ttl_hours cleanup deletes only expired files
+    const cacheDir = Path.join(tempRoot, "temp")
+    await mkdir(cacheDir, { recursive: true })
+    const oldFile = Path.join(cacheDir, "expired.bin")
+    const freshFile = Path.join(cacheDir, "fresh.bin")
+    await writeFile(oldFile, "old")
+    await writeFile(freshFile, "fresh")
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000)
+    await utimes(oldFile, twoHoursAgo, twoHoursAgo)
+
+    const removed = await proj.cleanupTempCache(tempRoot)
+    assert.deepEqual(removed, [oldFile])
+    await assert.rejects(() => access(oldFile))
+    await access(freshFile)
+  } finally {
+    await proj.stop()
+  }
+})
+

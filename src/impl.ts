@@ -1,3 +1,5 @@
+import { readdir, stat, unlink } from "node:fs/promises"
+import Path from "node:path"
 import icqq from "icqq"
 import type { HandleMap } from "philia/connect/common/type.js"
 import { makeLogger } from "philia/logger"
@@ -16,6 +18,9 @@ import EventHandle from "philia/protocol/common/event.js"
 import { API, Event } from "#convert"
 
 export const DEFAULT_SLIDER_PROXY = "https://GT.928100.xyz/captcha/slider"
+export const DEFAULT_CACHE_TTL_HOURS = 24
+export const DEFAULT_RELOGIN_MAX_RETRIES = 5
+export const DEFAULT_RELOGIN_BASE_DELAY_MS = 2000
 
 export interface IConfig extends Common.IConfig {
   name: string
@@ -23,6 +28,92 @@ export interface IConfig extends Common.IConfig {
   passwd?: string
   config?: icqq.Config
   slider?: string | URL
+  sign_api_addrs?: string[]
+  cache_ttl_hours?: number
+  relogin_max_retries?: number
+  relogin_base_delay_ms?: number
+}
+
+export interface SignProbeResult {
+  url: string
+  latencyMs: number
+  status?: number
+  ok: boolean
+  error?: string
+}
+
+export async function probeSignEndpoints(
+  endpoints: string[],
+  timeoutMs = 3000,
+  fetchFn: typeof fetch = fetch,
+): Promise<{ selected?: string; results: SignProbeResult[] }> {
+  const candidates = endpoints.map(u => String(u).trim()).filter(Boolean)
+  if (!candidates.length) return { results: [] }
+
+  const results = await Promise.all(
+    candidates.map(async (url): Promise<SignProbeResult> => {
+      const start = performance.now()
+      try {
+        const res = await fetchFn(url, {
+          method: "GET",
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: {
+            "User-Agent": "Philia-Impl-ICQQ/0.0.1",
+          },
+        })
+        const latencyMs = Math.max(0, Math.round(performance.now() - start))
+        return { url, latencyMs, status: res.status, ok: res.ok }
+      } catch (err) {
+        const latencyMs = Math.max(0, Math.round(performance.now() - start))
+        return {
+          url,
+          latencyMs,
+          ok: false,
+          error: (err as Error)?.message ?? String(err),
+        }
+      }
+    }),
+  )
+
+  const healthy = results.filter(r => r.ok).sort((a, b) => a.latencyMs - b.latencyMs)
+  return {
+    selected: healthy[0]?.url,
+    results,
+  }
+}
+
+export async function cleanupExpiredCache(
+  baseDir: string,
+  ttlHours: number,
+  nowMs = Date.now(),
+): Promise<string[]> {
+  if (!Number.isFinite(ttlHours) || ttlHours <= 0) return []
+  const cutoff = nowMs - ttlHours * 60 * 60 * 1000
+  const removed: string[] = []
+  const tempDirs = ["temp", "cache", "image", "record", "video"]
+
+  for (const sub of tempDirs) {
+    const targetDir = Path.join(baseDir, sub)
+    let entries: string[]
+    try {
+      entries = await readdir(targetDir)
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      const fullPath = Path.join(targetDir, entry)
+      try {
+        const info = await stat(fullPath)
+        if (info.isFile() && info.mtimeMs < cutoff) {
+          await unlink(fullPath)
+          removed.push(fullPath)
+        }
+      } catch {
+        // Ignore transient fs errors on individual temp entries
+      }
+    }
+  }
+  return removed
 }
 
 export function getPlatformOptions(): PhiliaOptionItem[] {
@@ -36,7 +127,10 @@ export function getPlatformOptions(): PhiliaOptionItem[] {
   ]
   const maybeCustom = (icqq.Platform as unknown as Record<string, number | undefined>).Custom
   if (typeof maybeCustom === "number") {
-    options.push({ value: maybeCustom, label: `Custom 自定义 (${maybeCustom})` })
+    options.push({
+      value: maybeCustom,
+      label: `Custom 自定义 (${maybeCustom})`,
+    })
   }
   return options
 }
@@ -48,12 +142,17 @@ export class Project extends Common.Project {
   handle: API
   event: Event
   event_handle: EventHandle
+  fetchFn: typeof fetch = fetch
+  signProbeTimeoutMs = 3000
 
   constructor(config: IConfig, clientOverride?: icqq.Client) {
     super(config)
     this.client =
       clientOverride ??
-      new icqq.Client({ data_dir: `Data/${this.config.uin}`, ...this.config.config })
+      new icqq.Client({
+        data_dir: `Data/${this.config.uin}`,
+        ...this.config.config,
+      })
     this.client.logger = makeLogger("ICQQ")
     this.event = new Event(this)
     this.handle = new API(this)
@@ -141,6 +240,58 @@ export class Project extends Common.Project {
             skipInWizard: true,
             group: "账号与登录",
             order: 12,
+          },
+        },
+        sign_api_addrs: {
+          type: "array",
+          items: { type: "string", format: "http-url" },
+          title: "QSign 备用签名地址列表",
+          description: "登录前并发探测并自动选择延迟最低的可用签名端点",
+          "x-philia": {
+            title: "QSign 备用签名地址列表",
+            skipInWizard: true,
+            group: "账号与登录",
+            order: 13,
+          },
+        },
+        cache_ttl_hours: {
+          type: "number",
+          minimum: 0,
+          default: DEFAULT_CACHE_TTL_HOURS,
+          title: "临时媒体缓存保留时长（小时）",
+          description: "启动时自动清理 Data/<uin> 下超过该时长的临时媒体文件（设为 0 禁用）",
+          "x-philia": {
+            title: "临时媒体缓存保留时长（小时）",
+            widget: "number",
+            skipInWizard: true,
+            group: "账号与登录",
+            order: 14,
+          },
+        },
+        relogin_max_retries: {
+          type: "integer",
+          minimum: 0,
+          default: DEFAULT_RELOGIN_MAX_RETRIES,
+          title: "临时掉线自动重连最大次数",
+          "x-philia": {
+            title: "临时掉线自动重连最大次数",
+            widget: "number",
+            skipInWizard: true,
+            group: "账号与登录",
+            order: 15,
+          },
+        },
+        relogin_base_delay_ms: {
+          type: "integer",
+          minimum: 100,
+          default: DEFAULT_RELOGIN_BASE_DELAY_MS,
+          title: "自动重连指数退避基础延迟（毫秒）",
+          "x-philia": {
+            title: "自动重连指数退避基础延迟（毫秒）",
+            widget: "number",
+            skipInWizard: true,
+            group: "账号与登录",
+            order: 16,
           },
         },
         config: {
@@ -341,7 +492,56 @@ export class Project extends Common.Project {
     }
   }
 
-  start() {
+  async selectSignEndpoint(): Promise<string | undefined> {
+    const list: string[] = []
+    if (Array.isArray(this.config.sign_api_addrs)) {
+      list.push(...this.config.sign_api_addrs)
+    }
+    if (
+      typeof this.config.config?.sign_api_addr === "string" &&
+      this.config.config.sign_api_addr.trim()
+    ) {
+      list.push(this.config.config.sign_api_addr.trim())
+    }
+    const unique = Array.from(new Set(list.map(u => String(u).trim()).filter(Boolean)))
+    if (!unique.length) return undefined
+
+    const { selected, results } = await probeSignEndpoints(
+      unique,
+      this.signProbeTimeoutMs,
+      this.fetchFn,
+    )
+    if (selected) {
+      this.config.config ??= {}
+      this.config.config.sign_api_addr = selected
+      const clientCfg = (this.client as unknown as { config?: { sign_api_addr?: string } }).config
+      if (clientCfg) clientCfg.sign_api_addr = selected
+      this.logger.info(`已选择可用签名端点: ${selected}`)
+      return selected
+    }
+
+    const detail = results
+      .map(r => `${r.url} (${r.status ? `HTTP ${r.status}` : (r.error ?? "失败")})`)
+      .join("；")
+    this.logger.warn(`所有 QSign 签名端点探测失败: ${detail}`)
+    this.manager?.notice.publish({
+      name: "QSign 签名端点不可用",
+      desc: `所有配置的签名端点探测均失败，将继续尝试登录但可能触发风控。详情：${detail}`,
+      kind: "info",
+      priority: "urgent",
+      payload: { kind: "info", level: "warn" },
+    })
+    return undefined
+  }
+
+  async cleanupTempCache(baseDir = Path.join("Data", String(this.config.uin))): Promise<string[]> {
+    const ttl = this.config.cache_ttl_hours ?? DEFAULT_CACHE_TTL_HOURS
+    return cleanupExpiredCache(baseDir, ttl)
+  }
+
+  async start() {
+    await this.cleanupTempCache().catch(err => this.logger.warn("清理临时媒体缓存失败", err))
+    await this.selectSignEndpoint().catch(err => this.logger.warn("探测签名端点失败", err))
     const password =
       typeof this.config.passwd === "string" && this.config.passwd.length > 0
         ? this.config.passwd
