@@ -3,8 +3,11 @@ import type * as icqqMsg from "icqq/lib/message/elements.js";
 import type * as Philia from "philia/protocol/type";
 import type { Project as Impl } from "#impl.js";
 export type MessageBase = icqqMsg.TextElem | icqqMsg.AtElem | icqqMsg.ReplyElem | icqqMsg.QuoteElem | icqqMsg.FileElem | icqqMsg.ImageElem | icqqMsg.PttElem | icqqMsg.VideoElem | icqqMsg.MarkdownElem | icqqMsg.ButtonElem;
-export type MessageExtend = Exclude<icqqMsg.MessageElem, MessageBase>;
-export declare const ExtendArray: MessageExtend["type"][];
+export type MessageExtend = Exclude<icqqMsg.MessageElem, MessageBase> | {
+	type: string;
+	[key: string]: unknown;
+};
+export declare const ExtendArray: string[];
 /** 消息转换器 */
 export declare class ICQQtoPhilia {
 	impl: Impl;
@@ -25,9 +28,13 @@ export declare class ICQQtoPhilia {
 	_text(text: any, markdown?: string): void;
 	text(ms: icqqMsg.TextElem): void;
 	at(ms: icqqMsg.AtElem): Promise<void>;
-	file(ms: icqqMsg.FileElem): Promise<void>;
+	file(ms: icqqMsg.FileElem & {
+		file?: string;
+	}): Promise<void>;
 	image(ms: icqqMsg.ImageElem): Promise<void>;
-	record(ms: icqqMsg.PttElem): Promise<void>;
+	record(ms: icqqMsg.PttElem & {
+		fid?: string;
+	}): Promise<void>;
 	video(ms: icqqMsg.VideoElem): Promise<void>;
 	reply(ms: icqqMsg.ReplyElem): void;
 	quote(ms: icqqMsg.Quotable): Promise<void>;

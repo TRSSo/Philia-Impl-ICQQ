@@ -13,8 +13,8 @@ export default class ICQQtoPhilia implements IAPI {
 		};
 		proto: icqq.Apk;
 	};
-	receiveEvent({ event }: API.Req<"receiveEvent">, client?: Parameters<typeof this.impl.event_handle.receive>[1]): void;
-	unreceiveEvent({ event }: API.Req<"unreceiveEvent">, client?: Parameters<typeof this.impl.event_handle.unreceive>[1]): void;
+	receiveEvent({ event }: API.Req<"receiveEvent">, client?: Parameters<typeof this.impl.event_handle.receive>[1]): Event.Handle[];
+	unreceiveEvent({ event }: API.Req<"unreceiveEvent">, client?: Parameters<typeof this.impl.event_handle.unreceive>[1]): Event.Handle[];
 	getSelfInfo(): {
 		id: string;
 		name: string;
@@ -38,11 +38,11 @@ export default class ICQQtoPhilia implements IAPI {
 	sendMsg({ scene, id, data }: API.Req<"sendMsg">): Promise<Message.RSendMsg>;
 	sendMultiMsg({ scene, id, data }: API.Req<"sendMultiMsg">): Promise<Message.RSendMsg[]>;
 	_sendFile({ scene, id, data }: API.Req<"_sendFile">): Promise<string>;
-	getMsg({ id }: API.Req<"getMsg">): Promise<Event.UserMessage | Event.GroupMessage>;
+	getMsg({ id }: API.Req<"getMsg">): Promise<Event.GroupMessage | Event.UserMessage>;
 	delMsg({ id }: API.Req<"delMsg">): Promise<void>;
 	sendMsgForward({ scene, id, mid }: API.Req<"sendMsgForward">): Promise<Message.RSendMsg>;
 	getFile({ id }: API.Req<"getFile">): Message.URLFile;
-	getChatHistory({ type, id, count, newer }: API.Req<"getChatHistory">): Promise<(Event.UserMessage | Event.GroupMessage)[]>;
+	getChatHistory({ type, id, count, newer }: API.Req<"getChatHistory">): Promise<(Event.GroupMessage | Event.UserMessage)[]>;
 	getUserList({ refresh }?: API.Req<"getUserList">): Promise<string[]>;
 	getUserArray({ refresh }?: API.Req<"getUserArray">): Promise<Contact.User[]>;
 	getGroupList({ refresh }?: API.Req<"getGroupList">): Promise<string[]>;
@@ -85,8 +85,8 @@ export default class ICQQtoPhilia implements IAPI {
 		file_count: number;
 		max_file_count: number;
 	}>;
-	getGroupFSStat({ id, fid }: API.Req<"getGroupFSStat">): Promise<icqq.GfsFileStat | icqq.GfsDirStat>;
-	getGroupFSDir({ id, pid, start, limit }: API.Req<"getGroupFSDir">): Promise<(icqq.GfsFileStat | icqq.GfsDirStat)[]>;
+	getGroupFSStat({ id, fid }: API.Req<"getGroupFSStat">): Promise<icqq.GfsDirStat | icqq.GfsFileStat>;
+	getGroupFSDir({ id, pid, start, limit }: API.Req<"getGroupFSDir">): Promise<(icqq.GfsDirStat | icqq.GfsFileStat)[]>;
 	addGroupFSDir({ id, name }: API.Req<"addGroupFSDir">): Promise<icqq.GfsDirStat>;
 	delGroupFSFile({ id, fid }: API.Req<"delGroupFSFile">): Promise<void>;
 	renameGroupFSFile({ id, fid, name }: API.Req<"renameGroupFSFile">): Promise<void>;
@@ -99,7 +99,7 @@ export default class ICQQtoPhilia implements IAPI {
 	addGroupEssence({ id, seq, rand }: API.Req<"addGroupEssence">): Promise<void>;
 	delGroupEssence({ id, seq, rand }: API.Req<"delGroupEssence">): Promise<void>;
 	setReaded({ id, seq, time }: API.Req<"setReaded">): Promise<void>;
-	setMessageRate({ id, times }: API.Req<"setMessageRate">): any;
+	setMessageRate({ id, times }: API.Req<"setMessageRate">): Promise<void>;
 	setGroupJoinType({ id, type, question, answer }: API.Req<"setGroupJoinType">): Promise<void>;
 	getGroupAtAllRemainder({ id }: API.Req<"getGroupAtAllRemainder">): Promise<number>;
 	sendGroupUserInvite({ id, uid }: API.Req<"sendGroupUserInvite">): Promise<void>;
