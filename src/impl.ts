@@ -1,4 +1,5 @@
-import { readdir, stat, unlink } from "node:fs/promises"
+import { createHash } from "node:crypto"
+import { chmod, mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises"
 import Path from "node:path"
 import icqq from "icqq"
 import type { HandleMap } from "philia/connect/common/type.js"
@@ -16,16 +17,41 @@ import {
 import { renderCreateWizard, renderSettingsMenu } from "philia/project/schema/tui.js"
 import EventHandle from "philia/protocol/common/event.js"
 import { API, Event } from "#convert"
+import { OutboundPacer } from "./pacer.js"
+
+export { isTransientTimeoutError, OutboundPacer, type OutboundPacerOptions } from "./pacer.js"
 
 export const DEFAULT_SLIDER_PROXY = "https://GT.928100.xyz/captcha/slider"
 export const DEFAULT_CACHE_TTL_HOURS = 24
 export const DEFAULT_RELOGIN_MAX_RETRIES = 5
 export const DEFAULT_RELOGIN_BASE_DELAY_MS = 2000
 
+export type ProtocolPreset = "custom" | "apad" | "android" | "watch" | "ipad" | "macos"
+
+export const PROTOCOL_PRESETS: Record<
+  Exclude<ProtocolPreset, "custom">,
+  { label: string; platform: number; ver: string }
+> = {
+  apad: { label: "aPad 平板 (推荐)", platform: icqq.Platform.aPad ?? 2, ver: "9.0.90" },
+  android: { label: "Android 手机", platform: icqq.Platform.Android ?? 1, ver: "9.0.90" },
+  watch: { label: "Watch 手表", platform: icqq.Platform.Watch ?? 3, ver: "2.0.8" },
+  ipad: { label: "iPad 平板", platform: icqq.Platform.iPad ?? 5, ver: "9.0.90" },
+  macos: { label: "macOS 桌面端", platform: icqq.Platform.iMac ?? 4, ver: "6.9.20" },
+}
+
 export interface IConfig extends Common.IConfig {
   name: string
   uin: number
   passwd?: string
+  data_dir?: string
+  session_bundle_base64?: string
+  protocol_preset?: ProtocolPreset
+  allow_markdown?: boolean
+  allow_button?: boolean
+  send_min_interval_ms?: number
+  send_global_rate_per_min?: number
+  send_max_queue_depth?: number
+  send_timeout_retries?: number
   config?: icqq.Config
   slider?: string | URL
   sign_api_addrs?: string[]
@@ -34,19 +60,86 @@ export interface IConfig extends Common.IConfig {
   relogin_base_delay_ms?: number
 }
 
+export interface SessionBundleFile {
+  name: string
+  sha256: string
+  contentBase64: string
+}
+
+export interface SessionBundle {
+  version: 1
+  uin: number
+  instanceId: string
+  createdAt: string
+  warning: string
+  files: SessionBundleFile[]
+  manifestSha256: string
+}
+
+export interface SignVersionInfo {
+  version?: string
+  protocol?: string
+  raw?: Record<string, unknown>
+}
+
 export interface SignProbeResult {
   url: string
   latencyMs: number
   status?: number
   ok: boolean
   error?: string
+  versionInfo?: SignVersionInfo
+}
+
+export function resolveSafeDataDir(uin: number, rawDataDir?: string): string {
+  const trimmed = typeof rawDataDir === "string" ? rawDataDir.trim() : ""
+  if (!trimmed) return Path.join("Data", String(uin))
+  if (Path.isAbsolute(trimmed)) return Path.normalize(trimmed)
+  const cwd = Path.resolve(process.cwd())
+  const resolved = Path.resolve(cwd, trimmed)
+  const rel = Path.relative(cwd, resolved)
+  if (rel.startsWith("..") || Path.isAbsolute(rel)) {
+    throw TypeError(`data_dir 不能包含越界路径: ${trimmed}`)
+  }
+  return rel || Path.join("Data", String(uin))
+}
+
+function sha256Hex(data: Buffer | string): string {
+  return createHash("sha256").update(data).digest("hex")
+}
+
+function isSessionFilename(filename: string): boolean {
+  const lower = filename.toLowerCase()
+  return (
+    lower === "device.json" ||
+    lower === "token" ||
+    lower.endsWith("_token") ||
+    lower.includes("token") ||
+    lower.includes("qimei") ||
+    lower.includes("t544")
+  )
+}
+
+function parseSignVersionPayload(body: unknown): SignVersionInfo | undefined {
+  if (!body || typeof body !== "object") return undefined
+  const rec = body as Record<string, unknown>
+  const nested =
+    rec.data && typeof rec.data === "object" ? (rec.data as Record<string, unknown>) : undefined
+  const versionCandidate =
+    rec.version ?? rec.qq_version ?? rec.ver ?? nested?.version ?? nested?.qq_version ?? nested?.ver
+  const protocolCandidate =
+    rec.protocol ?? rec.protocol_version ?? nested?.protocol ?? nested?.protocol_version
+  const version = typeof versionCandidate === "string" ? versionCandidate.trim() : undefined
+  const protocol = typeof protocolCandidate === "string" ? protocolCandidate.trim() : undefined
+  if (!version && !protocol) return undefined
+  return { version, protocol, raw: rec }
 }
 
 export async function probeSignEndpoints(
   endpoints: string[],
   timeoutMs = 3000,
   fetchFn: typeof fetch = fetch,
-): Promise<{ selected?: string; results: SignProbeResult[] }> {
+): Promise<{ selected?: string; selectedResult?: SignProbeResult; results: SignProbeResult[] }> {
   const candidates = endpoints.map(u => String(u).trim()).filter(Boolean)
   if (!candidates.length) return { results: [] }
 
@@ -63,7 +156,19 @@ export async function probeSignEndpoints(
         })
         const latencyMs = Math.max(0, Math.round(performance.now() - start))
         const ok = res.status < 500 && res.status !== 401 && res.status !== 403
-        return { url, latencyMs, status: res.status, ok }
+        let versionInfo: SignVersionInfo | undefined
+        if (ok && typeof res.headers?.get === "function" && typeof res.text === "function") {
+          const contentType = res.headers.get("content-type") ?? ""
+          if (contentType.toLowerCase().includes("json")) {
+            try {
+              const text = await res.text()
+              if (text) versionInfo = parseSignVersionPayload(JSON.parse(text))
+            } catch {
+              // Non-JSON or unreadable response body is fine for reachability probes
+            }
+          }
+        }
+        return { url, latencyMs, status: res.status, ok, ...(versionInfo ? { versionInfo } : {}) }
       } catch (err) {
         const latencyMs = Math.max(0, Math.round(performance.now() - start))
         return {
@@ -86,6 +191,7 @@ export async function probeSignEndpoints(
     })
   return {
     selected: healthy[0]?.url,
+    selectedResult: healthy[0],
     results,
   }
 }
@@ -94,9 +200,10 @@ export async function cleanupExpiredCache(
   baseDir: string,
   ttlHours: number,
   nowMs = Date.now(),
+  force = false,
 ): Promise<string[]> {
-  if (!Number.isFinite(ttlHours) || ttlHours <= 0) return []
-  const cutoff = nowMs - ttlHours * 60 * 60 * 1000
+  if (!force && (!Number.isFinite(ttlHours) || ttlHours <= 0)) return []
+  const cutoff = force ? Number.POSITIVE_INFINITY : nowMs - ttlHours * 60 * 60 * 1000
   const removed: string[] = []
   const tempDirs = ["temp", "cache", "image", "record", "video"]
 
@@ -150,15 +257,27 @@ export class Project extends Common.Project {
   handle: API
   event: Event
   event_handle: EventHandle
+  pacer: OutboundPacer
+  dataDir: string
   fetchFn: typeof fetch = fetch
   signProbeTimeoutMs = 3000
 
   constructor(config: IConfig, clientOverride?: icqq.Client) {
     super(config)
+    this.dataDir = resolveSafeDataDir(
+      this.config.uin,
+      this.config.data_dir ?? this.config.config?.data_dir,
+    )
+    this.pacer = new OutboundPacer({
+      minIntervalMs: this.config.send_min_interval_ms ?? 0,
+      globalRatePerMin: this.config.send_global_rate_per_min ?? 0,
+      maxQueueDepth: this.config.send_max_queue_depth ?? 64,
+      timeoutRetries: this.config.send_timeout_retries ?? 0,
+    })
     this.client =
       clientOverride ??
       new icqq.Client({
-        data_dir: `Data/${this.config.uin}`,
+        data_dir: this.dataDir,
         ...this.config.config,
       })
     this.client.logger = makeLogger("ICQQ")
@@ -301,6 +420,137 @@ export class Project extends Common.Project {
             skipInWizard: true,
             group: "账号与登录",
             order: 16,
+          },
+        },
+        data_dir: {
+          type: "string",
+          title: "设备数据目录 (data_dir)",
+          description: "默认使用 Data/<uin>；支持挂载容器持久化卷路径（禁止相对路径越界）",
+          "x-philia": {
+            title: "设备数据目录 (data_dir)",
+            placeholder: "留空使用 Data/<uin>",
+            widget: "text",
+            omitIfEmpty: true,
+            skipInWizard: true,
+            group: "容器与设备身份",
+            order: 17,
+          },
+        },
+        session_bundle_base64: {
+          type: "string",
+          title: "会话备份恢复包 (Base64)",
+          description: "可选；当 data_dir 中不存在 device.json 时自动校验 SHA-256 并恢复会话文件",
+          "x-philia": {
+            title: "会话备份恢复包 (Base64)",
+            widget: "password",
+            secret: true,
+            omitIfEmpty: true,
+            skipInWizard: true,
+            group: "容器与设备身份",
+            order: 18,
+          },
+        },
+        protocol_preset: {
+          type: "string",
+          enum: ["custom", "apad", "android", "watch", "ipad", "macos"],
+          default: "custom",
+          title: "协议预设 (protocol_preset)",
+          description: "提供建议的 platform 与协议版本默认值（显式设置 config.ver 时以显式值为准）",
+          "x-philia": {
+            title: "协议预设 (protocol_preset)",
+            widget: "select",
+            options: [
+              { value: "custom", label: "自定义 (custom)" },
+              { value: "apad", label: PROTOCOL_PRESETS.apad.label },
+              { value: "android", label: PROTOCOL_PRESETS.android.label },
+              { value: "watch", label: PROTOCOL_PRESETS.watch.label },
+              { value: "ipad", label: PROTOCOL_PRESETS.ipad.label },
+              { value: "macos", label: PROTOCOL_PRESETS.macos.label },
+            ],
+            skipInWizard: true,
+            group: "ICQQ 协议参数",
+            order: 19,
+          },
+        },
+        allow_markdown: {
+          type: "boolean",
+          default: false,
+          title: "启用原生 Markdown 出站",
+          description: "关闭时自动降级为纯文本以兼容普通 QQ 账号",
+          "x-philia": {
+            title: "启用原生 Markdown 出站",
+            widget: "checkbox",
+            skipInWizard: true,
+            group: "发送与风控",
+            order: 40,
+          },
+        },
+        allow_button: {
+          type: "boolean",
+          default: false,
+          title: "启用原生按钮出站",
+          description: "将 Philia button 消息段反向映射为 ICQQ button 元素",
+          "x-philia": {
+            title: "启用原生按钮出站",
+            widget: "checkbox",
+            skipInWizard: true,
+            group: "发送与风控",
+            order: 41,
+          },
+        },
+        send_min_interval_ms: {
+          type: "integer",
+          minimum: 0,
+          default: 0,
+          title: "同目标最小发送间隔（毫秒）",
+          description: "0 表示不限速；开启后自动叠加 ±20% 随机抖动",
+          "x-philia": {
+            title: "同目标最小发送间隔（毫秒）",
+            widget: "number",
+            skipInWizard: true,
+            group: "发送与风控",
+            order: 42,
+          },
+        },
+        send_global_rate_per_min: {
+          type: "integer",
+          minimum: 0,
+          default: 0,
+          title: "全局每分钟最大发送数",
+          description: "令牌桶全局限速；0 表示不限制",
+          "x-philia": {
+            title: "全局每分钟最大发送数",
+            widget: "number",
+            skipInWizard: true,
+            group: "发送与风控",
+            order: 43,
+          },
+        },
+        send_max_queue_depth: {
+          type: "integer",
+          minimum: 1,
+          default: 64,
+          title: "单目标发送队列最大深度",
+          "x-philia": {
+            title: "单目标发送队列最大深度",
+            widget: "number",
+            skipInWizard: true,
+            group: "发送与风控",
+            order: 44,
+          },
+        },
+        send_timeout_retries: {
+          type: "integer",
+          minimum: 0,
+          default: 0,
+          title: "网络超时发送重试次数",
+          description: "仅重试瞬时网络/发包超时，绝不重试风控、禁言或参数错误",
+          "x-philia": {
+            title: "网络超时发送重试次数",
+            widget: "number",
+            skipInWizard: true,
+            group: "发送与风控",
+            order: 45,
           },
         },
         config: {
@@ -488,6 +738,24 @@ export class Project extends Common.Project {
       throw TypeError("请输入正确的QQ号")
     }
 
+    this.dataDir = resolveSafeDataDir(
+      this.config.uin,
+      this.config.data_dir ?? this.config.config?.data_dir,
+    )
+    this.config.config.data_dir = this.dataDir
+
+    if (this.config.protocol_preset && this.config.protocol_preset !== "custom") {
+      const preset = PROTOCOL_PRESETS[this.config.protocol_preset]
+      if (preset) {
+        if (this.config.config.platform === undefined) {
+          this.config.config.platform = preset.platform
+        }
+        if (!this.config.config.ver || !String(this.config.config.ver).trim()) {
+          this.config.config.ver = preset.ver
+        }
+      }
+    }
+
     if (this.config.slider !== undefined && String(this.config.slider).trim() !== "") {
       try {
         const parsed = new URL(String(this.config.slider))
@@ -499,6 +767,115 @@ export class Project extends Common.Project {
     } else {
       this.config.slider = undefined
     }
+  }
+
+  async exportSessionBundle(targetPath?: string): Promise<SessionBundle> {
+    const dir = this.dataDir || resolveSafeDataDir(this.config.uin, this.config.data_dir)
+    const entries = await readdir(dir).catch(() => [] as string[])
+    const files: SessionBundleFile[] = []
+    for (const entry of entries.sort()) {
+      if (!isSessionFilename(entry)) continue
+      const fullPath = Path.join(dir, entry)
+      const info = await stat(fullPath).catch(() => undefined)
+      if (!info?.isFile()) continue
+      const content = await readFile(fullPath)
+      files.push({
+        name: entry,
+        sha256: sha256Hex(content),
+        contentBase64: content.toString("base64"),
+      })
+    }
+    const manifestPayload = JSON.stringify({
+      version: 1,
+      uin: this.config.uin,
+      files: files.map(f => ({ name: f.name, sha256: f.sha256 })),
+    })
+    const bundle: SessionBundle = {
+      version: 1,
+      uin: this.config.uin,
+      instanceId: this.config.id,
+      createdAt: new Date().toISOString(),
+      warning: "请勿在多个容器/实例中同时使用同一份会话备份登录，否则将触发互踢或风控。",
+      files,
+      manifestSha256: sha256Hex(manifestPayload),
+    }
+    if (targetPath) {
+      await mkdir(Path.dirname(targetPath), { recursive: true })
+      await writeFile(targetPath, JSON.stringify(bundle, null, 2), { mode: 0o600 })
+      await chmod(targetPath, 0o600).catch(() => undefined)
+    }
+    return bundle
+  }
+
+  async importSessionBundle(
+    bundleInput: SessionBundle | string,
+    targetDir?: string,
+  ): Promise<string[]> {
+    let parsed: SessionBundle
+    if (typeof bundleInput === "string") {
+      const trimmed = bundleInput.trim()
+      if (trimmed.startsWith("{")) {
+        parsed = JSON.parse(trimmed) as SessionBundle
+      } else {
+        const decoded = Buffer.from(trimmed, "base64").toString("utf8")
+        parsed = JSON.parse(decoded) as SessionBundle
+      }
+    } else {
+      parsed = bundleInput
+    }
+
+    if (parsed?.version !== 1 || !Array.isArray(parsed.files)) {
+      throw TypeError("无效的会话备份包格式")
+    }
+    if (parsed.uin !== this.config.uin) {
+      throw TypeError(`会话备份包 UIN 不匹配 (bundle=${parsed.uin}, config=${this.config.uin})`)
+    }
+
+    const manifestPayload = JSON.stringify({
+      version: 1,
+      uin: parsed.uin,
+      files: parsed.files.map(f => ({ name: f.name, sha256: f.sha256 })),
+    })
+    const expectedManifest = sha256Hex(manifestPayload)
+    if (parsed.manifestSha256 !== expectedManifest) {
+      throw Error("会话备份包清单校验失败 (manifestSha256 mismatch)")
+    }
+
+    const dir =
+      targetDir ?? (this.dataDir || resolveSafeDataDir(this.config.uin, this.config.data_dir))
+    await mkdir(dir, { recursive: true })
+    const written: string[] = []
+    for (const file of parsed.files) {
+      const safeName = Path.basename(file.name)
+      if (!safeName || safeName !== file.name || safeName === "." || safeName === "..") {
+        throw TypeError(`会话备份包包含非法文件名: ${file.name}`)
+      }
+      const bytes = Buffer.from(file.contentBase64, "base64")
+      const actualHash = sha256Hex(bytes)
+      if (actualHash !== file.sha256) {
+        throw Error(`会话文件校验失败: ${safeName} (sha256 mismatch)`)
+      }
+      const dest = Path.join(dir, safeName)
+      await writeFile(dest, bytes, { mode: 0o600 })
+      await chmod(dest, 0o600).catch(() => undefined)
+      written.push(dest)
+    }
+
+    this.logger.warn(
+      parsed.warning || "已导入会话备份，请确保没有其他容器/实例正在并发使用同一份设备身份。",
+    )
+    return written
+  }
+
+  async restoreSessionBundleIfNeeded(): Promise<string[]> {
+    const raw = this.config.session_bundle_base64
+    if (!raw?.trim()) return []
+    const devicePath = Path.join(this.dataDir, "device.json")
+    const exists = await stat(devicePath)
+      .then(s => s.isFile())
+      .catch(() => false)
+    if (exists) return []
+    return this.importSessionBundle(raw, this.dataDir)
   }
 
   async selectSignEndpoint(): Promise<string | undefined> {
@@ -515,7 +892,7 @@ export class Project extends Common.Project {
     const unique = Array.from(new Set(list.map(u => String(u).trim()).filter(Boolean)))
     if (!unique.length) return undefined
 
-    const { selected, results } = await probeSignEndpoints(
+    const { selected, selectedResult, results } = await probeSignEndpoints(
       unique,
       this.signProbeTimeoutMs,
       this.fetchFn,
@@ -526,6 +903,14 @@ export class Project extends Common.Project {
       const clientCfg = (this.client as unknown as { config?: { sign_api_addr?: string } }).config
       if (clientCfg) clientCfg.sign_api_addr = selected
       this.logger.info(`已选择可用签名端点: ${selected}`)
+      const remoteVer = selectedResult?.versionInfo?.version
+      const localVer =
+        this.config.config?.ver ||
+        (this.client.apk as { ver?: string; version?: string } | undefined)?.ver ||
+        (this.client.apk as { ver?: string; version?: string } | undefined)?.version
+      if (remoteVer && localVer && remoteVer !== localVer) {
+        this.logger.warn(`QSign 协议版本可能不匹配: 服务端=${remoteVer}, 本地配置=${localVer}`)
+      }
       return selected
     }
 
@@ -543,12 +928,15 @@ export class Project extends Common.Project {
     return undefined
   }
 
-  async cleanupTempCache(baseDir = Path.join("Data", String(this.config.uin))): Promise<string[]> {
+  async cleanupTempCache(baseDir = this.dataDir, force = false): Promise<string[]> {
     const ttl = this.config.cache_ttl_hours ?? DEFAULT_CACHE_TTL_HOURS
-    return cleanupExpiredCache(baseDir, ttl)
+    return cleanupExpiredCache(baseDir, ttl, Date.now(), force)
   }
 
   async start() {
+    await this.restoreSessionBundleIfNeeded().catch(err =>
+      this.logger.warn("恢复会话备份失败", err),
+    )
     await this.cleanupTempCache().catch(err => this.logger.warn("清理临时媒体缓存失败", err))
     await this.selectSignEndpoint().catch(err => this.logger.warn("探测签名端点失败", err))
     const password =

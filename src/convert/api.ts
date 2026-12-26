@@ -160,9 +160,12 @@ export default class ICQQtoPhilia implements IAPI {
         time: Math.floor(Date.now() / 1000),
       }
     }
-    const res = await (scene === "user"
-      ? this.impl.client.pickUser(+id).sendMsg(message.after)
-      : this.impl.client.pickGroup(+id).sendMsg(message.after))
+    const targetKey = `${scene}:${id}`
+    const res = await this.impl.pacer.schedule(targetKey, () =>
+      scene === "user"
+        ? this.impl.client.pickUser(+id).sendMsg(message.after)
+        : this.impl.client.pickGroup(+id).sendMsg(message.after),
+    )
     const ret: Message.RSendMsg = {
       time: res.time ?? Math.floor(Date.now() / 1000),
       id: res.message_id,
@@ -172,7 +175,14 @@ export default class ICQQtoPhilia implements IAPI {
     return ret
   }
 
-  async sendMultiMsg({ scene, id, data }: API.Req<"sendMultiMsg">) {
+  async _sendMultiMsg(
+    { scene, id, data }: API.Req<"sendMultiMsg">,
+    depth = 0,
+    visited: Set<string> = new Set(),
+  ) {
+    if (depth >= MessageConverter.MAX_FORWARD_DEPTH) {
+      throw Error(`合并转发嵌套深度超过限制 (max=${MessageConverter.MAX_FORWARD_DEPTH})`)
+    }
     const messages: icqq.Forwardable[] = []
     for (const i of data) {
       const message = await new MessageConverter.PhiliaToICQQ(
@@ -180,6 +190,8 @@ export default class ICQQtoPhilia implements IAPI {
         scene,
         id,
         i.message,
+        depth + 1,
+        new Set(visited),
       ).convert()
       if (!message.after.length) continue
       messages.push({
@@ -201,12 +213,21 @@ export default class ICQQtoPhilia implements IAPI {
     return [ret]
   }
 
+  async sendMultiMsg(req: API.Req<"sendMultiMsg">) {
+    return this._sendMultiMsg(req, 0, new Set())
+  }
+
   async _sendFile({ scene, id, data }: API.Req<"_sendFile">) {
     let file: string | Buffer | undefined
     switch (data.data) {
-      case "id":
-        /** 获取文件下载链接 */
+      case "id": {
+        const resolved = (await this.getFile({ id: data.id as string })) as Message.AFile
+        if (resolved.data === "url" && resolved.url) file = resolved.url
+        else if (resolved.data === "path" && typeof resolved.path === "string") file = resolved.path
+        else if (resolved.data === "binary" && resolved.binary instanceof Buffer)
+          file = resolved.binary
         break
+      }
       case "path":
       case "binary":
       case "url":
@@ -387,11 +408,65 @@ export default class ICQQtoPhilia implements IAPI {
   uploadCacheFile(): string {
     throw Error("暂不支持")
   }
-  clearCache() {}
+  async clearCache() {
+    await this.impl.cleanupTempCache(undefined, true)
+  }
 
-  async getForwardMsg({ id }: API.Req<"getForwardMsg">) {
+  async _getForwardMsg(
+    id: string,
+    depth = 0,
+    visited: Set<string> = new Set(),
+  ): Promise<Message.Forward[]> {
+    if (depth >= MessageConverter.MAX_FORWARD_DEPTH) {
+      return [
+        {
+          message: [{ type: "text", data: "[合并转发: 超过最大嵌套深度]" }],
+          summary: "[合并转发: 超过最大嵌套深度]",
+          user: { name: "系统提示" },
+        },
+      ]
+    }
+    if (visited.has(id)) {
+      return [
+        {
+          message: [{ type: "text", data: `[合并转发: 循环引用(${id})]` }],
+          summary: `[合并转发: 循环引用(${id})]`,
+          user: { name: "系统提示" },
+        },
+      ]
+    }
+    const nextVisited = new Set(visited)
+    nextVisited.add(id)
     const res = await this.impl.client.getForwardMsg(id)
-    return Promise.all(res.map(this.impl.event.ForwardMessage.bind(this.impl.event)))
+    if (!Array.isArray(res)) return []
+    const converted = await Promise.all(
+      res.map(this.impl.event.ForwardMessage.bind(this.impl.event)),
+    )
+    for (const item of converted) {
+      if (!Array.isArray(item.message)) continue
+      for (const seg of item.message) {
+        if (
+          typeof seg === "object" &&
+          seg !== null &&
+          seg.type === "extend" &&
+          seg.extend === "ICQQ.forward"
+        ) {
+          const nestedId = (seg.data as { id?: string } | undefined)?.id
+          if (typeof nestedId === "string" && nestedId) {
+            ;(seg as unknown as { nodes?: Message.Forward[] }).nodes = await this._getForwardMsg(
+              nestedId,
+              depth + 1,
+              nextVisited,
+            )
+          }
+        }
+      }
+    }
+    return converted
+  }
+
+  async getForwardMsg({ id }: API.Req<"getForwardMsg">): Promise<Message.Forward[]> {
+    return this._getForwardMsg(id, 0, new Set())
   }
 
   sendPoke({ scene, id, tid }: API.Req<"sendPoke">) {
@@ -476,8 +551,11 @@ export default class ICQQtoPhilia implements IAPI {
   getGroupFSDir({ id, pid, start, limit }: API.Req<"getGroupFSDir">) {
     return this.impl.client.pickGroup(+id).fs.dir(pid, start, limit)
   }
-  addGroupFSDir({ id, name }: API.Req<"addGroupFSDir">) {
-    return this.impl.client.pickGroup(+id).fs.mkdir(name)
+  addGroupFSDir({ id, name, pid }: API.Req<"addGroupFSDir"> & { pid?: string }) {
+    const fs = this.impl.client.pickGroup(+id).fs as icqq.Gfs & {
+      mkdir: (dirName: string, parentId?: string) => ReturnType<icqq.Gfs["mkdir"]>
+    }
+    return pid !== undefined ? fs.mkdir(name, pid) : fs.mkdir(name)
   }
   delGroupFSFile({ id, fid }: API.Req<"delGroupFSFile">) {
     return this.impl.client.pickGroup(+id).fs.rm(fid)
@@ -491,9 +569,9 @@ export default class ICQQtoPhilia implements IAPI {
   uploadGroupFSFile({ id, file, pid, name }: API.Req<"uploadGroupFSFile">) {
     return this.impl.client.pickGroup(+id).fs.upload(file, pid, name)
   }
-  forwardGroupFSFile({ id, fid, pid, name }: API.Req<"forwardGroupFSFile">) {
-    if (typeof fid === "string") fid = this.getGroupFSStat({ id, fid })
-    return this.impl.client.pickGroup(+id).fs.forward(fid as icqq.GfsFileStat, pid, name)
+  async forwardGroupFSFile({ id, fid, pid, name }: API.Req<"forwardGroupFSFile">) {
+    const target = typeof fid === "string" ? await this.getGroupFSStat({ id, fid }) : fid
+    return this.impl.client.pickGroup(+id).fs.forward(target as icqq.GfsFileStat, pid, name)
   }
   getGroupFSFile({ id, fid }: API.Req<"getGroupFSFile">) {
     return this.impl.client.pickGroup(+id).fs.download(fid)
@@ -563,8 +641,18 @@ export default class ICQQtoPhilia implements IAPI {
       const group = this.impl.client.pickGroup(+data.id) as icqq.Group & {
         setReaction?: (seq: number, eid: string, etype?: unknown) => Promise<unknown>
       }
-      return group.setReaction?.(data.seq!, data.eid, data.etype) as unknown as void
+      if (typeof group.setReaction !== "function") {
+        throw Object.assign(Error("当前 ICQQ 版本不支持设置群消息表情回应 (setReaction)"), {
+          code: "UNSUPPORTED_CAPABILITY",
+          capability: "setReaction",
+        })
+      }
+      return group.setReaction(data.seq!, data.eid, data.etype) as unknown as void
     }
+    throw Object.assign(Error(`不支持的表情回应场景: ${data.type}`), {
+      code: "UNSUPPORTED_CAPABILITY",
+      capability: "setReaction",
+    })
   }
   async delReaction(data: API.Req<"delReaction">) {
     if (data.type === "message") await this._getReactionType(data)
@@ -572,7 +660,17 @@ export default class ICQQtoPhilia implements IAPI {
       const group = this.impl.client.pickGroup(+data.id) as icqq.Group & {
         delReaction?: (seq: number, eid: string, etype?: unknown) => Promise<unknown>
       }
-      return group.delReaction?.(data.seq!, data.eid, data.etype) as unknown as void
+      if (typeof group.delReaction !== "function") {
+        throw Object.assign(Error("当前 ICQQ 版本不支持取消群消息表情回应 (delReaction)"), {
+          code: "UNSUPPORTED_CAPABILITY",
+          capability: "delReaction",
+        })
+      }
+      return group.delReaction(data.seq!, data.eid, data.etype) as unknown as void
     }
+    throw Object.assign(Error(`不支持的表情回应场景: ${data.type}`), {
+      code: "UNSUPPORTED_CAPABILITY",
+      capability: "delReaction",
+    })
   }
 }
