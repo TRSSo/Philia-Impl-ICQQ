@@ -444,3 +444,103 @@ test("Philia-Impl-ICQQ getFile, forward getChatHistory, and cache_ttl_hours clea
   }
 })
 
+test("probeSignEndpoints accepts POST-only 405/404 responses, rejects 401/403/502/timeout, and ranks 2xx first", async () => {
+  const { probeSignEndpoints } = await import("../lib/impl.js")
+
+  const postOnly = await probeSignEndpoints(
+    [
+      "http://dead-502.example/sign",
+      "http://auth-401.example/sign",
+      "http://auth-403.example/sign",
+      "http://timeout.example/sign",
+      "http://post-405.example/sign",
+      "http://post-404.example/sign",
+    ],
+    1000,
+    async url => {
+      if (url.includes("502")) return { status: 502, ok: false }
+      if (url.includes("401")) return { status: 401, ok: false }
+      if (url.includes("403")) return { status: 403, ok: false }
+      if (url.includes("timeout")) throw new Error("timeout")
+      if (url.includes("405")) {
+        await new Promise(r => setTimeout(r, 15))
+        return { status: 405, ok: false }
+      }
+      return { status: 404, ok: false }
+    },
+  )
+
+  assert.equal(postOnly.selected, "http://post-404.example/sign")
+  const byUrl = Object.fromEntries(postOnly.results.map(r => [r.url, r]))
+  assert.equal(byUrl["http://dead-502.example/sign"].ok, false)
+  assert.equal(byUrl["http://auth-401.example/sign"].ok, false)
+  assert.equal(byUrl["http://auth-403.example/sign"].ok, false)
+  assert.equal(byUrl["http://timeout.example/sign"].ok, false)
+  assert.equal(byUrl["http://post-405.example/sign"].ok, true)
+  assert.equal(byUrl["http://post-404.example/sign"].ok, true)
+
+  const ranked = await probeSignEndpoints(
+    ["http://fast-405.example/sign", "http://slower-200.example/sign"],
+    1000,
+    async url => {
+      if (url.includes("200")) {
+        await new Promise(r => setTimeout(r, 20))
+        return { status: 200, ok: true }
+      }
+      return { status: 405, ok: false }
+    },
+  )
+  assert.equal(ranked.selected, "http://slower-200.example/sign")
+})
+
+test("Philia-Impl-ICQQ forwards resume_from_seq, marks sign_api_addrs as tags, and calls selectSignEndpoint before relogin", async t => {
+  const { dataSock, mgrSock } = await makeTempSockets(t)
+  const schema = Project.getConfigSchema("ICQQ")
+  assert.equal(schema.properties.sign_api_addrs["x-philia"].widget, "tags")
+
+  const mock = new MockIcqqClient()
+  const proj = new Project(
+    {
+      id: "icqq-resume-and-relogin-failover",
+      name: "ICQQ",
+      uin: 890123,
+      relogin_max_retries: 2,
+      relogin_base_delay_ms: 10,
+      philia: { name: "Philia", type: "Socket", role: "Server", path: dataSock },
+      manager: {
+        logger: { max_lines: 50 },
+        philia: { name: "Manager", type: "Socket", role: "Server", path: mgrSock },
+      },
+    },
+    mock,
+  )
+
+  try {
+    let forwardedSeq
+    const origReceive = proj.event_handle.receive.bind(proj.event_handle)
+    proj.event_handle.receive = (event, client, resumeFromSeq) => {
+      forwardedSeq = resumeFromSeq
+      return origReceive(event, client, resumeFromSeq)
+    }
+    const fakeClient = { logger: { error() {}, warn() {} }, request: async () => {} }
+    proj.handle.receiveEvent(
+      { event: [{ type: "message", handle: "handle" }], resume_from_seq: 42 },
+      fakeClient,
+    )
+    assert.equal(forwardedSeq, 42)
+
+    let selectCalled = 0
+    proj.selectSignEndpoint = async () => {
+      selectCalled += 1
+      return "http://backup-qsign.example/sign"
+    }
+    mock.login = async () => {
+      throw new Error("simulated relogin failure")
+    }
+    await proj.event["system.offline"]({ message: "temporary drop" })
+    await new Promise(r => setTimeout(r, 40))
+    assert.equal(selectCalled, 1)
+  } finally {
+    await proj.stop()
+  }
+})
