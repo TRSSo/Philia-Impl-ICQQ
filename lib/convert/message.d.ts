@@ -8,6 +8,8 @@ export type MessageExtend = Exclude<icqqMsg.MessageElem, MessageBase> | {
 	[key: string]: unknown;
 };
 export declare const ExtendArray: string[];
+export declare const MAX_FORWARD_DEPTH = 4;
+export declare function formatExtendSummary(type: string, data: unknown): string;
 /** 消息转换器 */
 export declare class ICQQtoPhilia {
 	impl: Impl;
@@ -50,19 +52,34 @@ export declare class PhiliaToICQQ {
 	after: (string | icqq.MessageElem)[];
 	summary: string;
 	file_id?: string[];
-	constructor(impl: Impl, scene: Philia.Event.Message["scene"], id: (Philia.Contact.User | Philia.Contact.Group)["id"], message: Philia.Message.Message);
+	depth: number;
+	visited: Set<string>;
+	constructor(impl: Impl, scene: Philia.Event.Message["scene"], id: (Philia.Contact.User | Philia.Contact.Group)["id"], message: Philia.Message.Message, depth?: number, visited?: Set<string>);
 	convert(): Promise<this>;
 	_text(text: any): void;
 	text(ms: Philia.Message.Text): void;
+	markdown(ms: {
+		type: "markdown";
+		markdown?: string;
+		data?: string;
+		content?: string;
+	}): void;
 	mention(ms: Philia.Message.Mention): void;
 	reply(ms: Philia.Message.Reply): void;
 	extend(ms: Philia.Message.Extend): void;
 	platform(ms: Philia.Message.Platform): void;
 	_file(type: MessageBase["type"], ms: Philia.Message.AFile): Promise<void>;
 	file(ms: Philia.Message.File): Promise<void>;
-	image(ms: Philia.Message.Image): void;
-	voice(ms: Philia.Message.Voice): void;
+	image(ms: Philia.Message.Image): Promise<void>;
+	voice(ms: Philia.Message.Voice): Promise<void>;
 	audio(ms: Philia.Message.Audio): Promise<void>;
-	video(ms: Philia.Message.File): void;
-	button(): void;
+	video(ms: Philia.Message.File): Promise<void>;
+	forward(ms: {
+		type: "forward";
+		data?: "id" | "nodes";
+		id?: string;
+		nodes?: Philia.Message.Forward[];
+	}): Promise<void>;
+	_reverseButton(btn: Philia.Message.ButtonType): icqqMsg.Button;
+	button(ms: Philia.Message.Button): void;
 }

@@ -36,7 +36,8 @@ export default class ICQQtoPhilia implements IAPI {
 	delGroup({ id, dismiss }: API.Req<"delGroup">): Promise<void>;
 	delGroupMember({ id, uid, block }: API.Req<"delGroupMember">): Promise<void>;
 	sendMsg({ scene, id, data }: API.Req<"sendMsg">): Promise<Message.RSendMsg>;
-	sendMultiMsg({ scene, id, data }: API.Req<"sendMultiMsg">): Promise<Message.RSendMsg[]>;
+	_sendMultiMsg({ scene, id, data }: API.Req<"sendMultiMsg">, depth?: number, visited?: Set<string>): Promise<Message.RSendMsg[]>;
+	sendMultiMsg(req: API.Req<"sendMultiMsg">): Promise<Message.RSendMsg[]>;
 	_sendFile({ scene, id, data }: API.Req<"_sendFile">): Promise<string>;
 	getMsg({ id }: API.Req<"getMsg">): Promise<Event.GroupMessage | Event.UserMessage>;
 	delMsg({ id }: API.Req<"delMsg">): Promise<void>;
@@ -52,7 +53,8 @@ export default class ICQQtoPhilia implements IAPI {
 	getRequestArray({ scene, count }?: API.Req<"getRequestArray">): Promise<Event.Request[]>;
 	setRequest({ id, result, reason }: API.Req<"setRequest">): Promise<void>;
 	uploadCacheFile(): string;
-	clearCache(): void;
+	clearCache(): Promise<void>;
+	_getForwardMsg(id: string, depth?: number, visited?: Set<string>): Promise<Message.Forward[]>;
 	getForwardMsg({ id }: API.Req<"getForwardMsg">): Promise<Message.Forward[]>;
 	sendPoke({ scene, id, tid }: API.Req<"sendPoke">): Promise<void>;
 	getGroupAnnounceList(): never[];
@@ -87,7 +89,9 @@ export default class ICQQtoPhilia implements IAPI {
 	}>;
 	getGroupFSStat({ id, fid }: API.Req<"getGroupFSStat">): Promise<icqq.GfsDirStat | icqq.GfsFileStat>;
 	getGroupFSDir({ id, pid, start, limit }: API.Req<"getGroupFSDir">): Promise<(icqq.GfsDirStat | icqq.GfsFileStat)[]>;
-	addGroupFSDir({ id, name }: API.Req<"addGroupFSDir">): Promise<icqq.GfsDirStat>;
+	addGroupFSDir({ id, name, pid }: API.Req<"addGroupFSDir"> & {
+		pid?: string;
+	}): Promise<icqq.GfsDirStat>;
 	delGroupFSFile({ id, fid }: API.Req<"delGroupFSFile">): Promise<void>;
 	renameGroupFSFile({ id, fid, name }: API.Req<"renameGroupFSFile">): Promise<void>;
 	moveGroupFSFile({ id, fid, pid }: API.Req<"moveGroupFSFile">): Promise<void>;
