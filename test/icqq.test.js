@@ -544,3 +544,374 @@ test("Philia-Impl-ICQQ forwards resume_from_seq, marks sign_api_addrs as tags, a
     await proj.stop()
   }
 })
+
+test("Philia-Impl-ICQQ awaits media id resolution, _sendFile id, GFS pid/forward, clearCache, and reaction capability errors", async t => {
+  const { dataSock, mgrSock } = await makeTempSockets(t)
+  const { mkdir, writeFile, access } = await import("node:fs/promises")
+  const tempRoot = await mkdtemp(Path.join(tmpdir(), "philia-icqq-media-"))
+  t.after(() => rm(tempRoot, { recursive: true, force: true }))
+
+  const mock = new MockIcqqClient()
+  const gfsCalls = []
+  const sentFiles = []
+  mock.pickFriend = () => ({
+    sendFile: async file => {
+      sentFiles.push(file)
+      return "friend_fid_1"
+    },
+    getFileUrl: async fid => `https://friend.example.com/${fid}`,
+  })
+  mock.pickGroup = gid => ({
+    info: { group_id: gid, group_name: "MediaGroup", shutup_time_whole: 0 },
+    getAvatarUrl: () => "https://example.com/g.png",
+    sendMsg: async msgs => ({ message_id: "g_msg_1", time: 1000, msgs }),
+    fs: {
+      stat: async fid => ({ fid, name: "doc.pdf", size: 1024 }),
+      download: async fid => `https://group.example.com/${fid}`,
+      mkdir: async (name, pid) => {
+        gfsCalls.push(["mkdir", name, pid])
+        return { name, pid }
+      },
+      forward: async (statObj, pid, name) => {
+        gfsCalls.push(["forward", statObj, pid, name])
+        return { ok: true }
+      },
+    },
+  })
+
+  const proj = new Project(
+    {
+      id: "icqq-media-gfs",
+      name: "ICQQ",
+      uin: 112233,
+      data_dir: tempRoot,
+      philia: { name: "Philia", type: "Socket", role: "Server", path: dataSock },
+      manager: {
+        logger: { max_lines: 50 },
+        philia: { name: "Manager", type: "Socket", role: "Server", path: mgrSock },
+      },
+    },
+    mock,
+  )
+
+  try {
+    const { Message } = await import("../lib/convert/index.js")
+    const conv = await new Message.PhiliaToICQQ(proj, "group", "1001", [
+      { type: "image", data: "id", id: "group:1001:img_1", name: "a.png" },
+      { type: "voice", data: "id", id: "group:1001:ptt_1", name: "b.silk" },
+      { type: "video", data: "id", id: "group:1001:vid_1", name: "c.mp4" },
+    ]).convert()
+
+    assert.equal(conv.after.length, 3)
+    assert.deepEqual(conv.after[0], { type: "image", file: "https://group.example.com/img_1" })
+    assert.deepEqual(conv.after[1], { type: "record", file: "https://group.example.com/ptt_1" })
+    assert.deepEqual(conv.after[2], { type: "video", file: "https://group.example.com/vid_1" })
+
+    const fid = await proj.handle._sendFile({
+      scene: "user",
+      id: "2002",
+      data: { type: "file", data: "id", id: "user:2002:f_99" },
+    })
+    assert.equal(fid, "friend_fid_1")
+    assert.equal(sentFiles[0], "https://friend.example.com/f_99")
+
+    await proj.handle.addGroupFSDir({ id: "1001", name: "logs", pid: "/parent" })
+    await proj.handle.forwardGroupFSFile({ id: "1001", fid: "fid_7", pid: "/dest", name: "copy.pdf" })
+    assert.deepEqual(gfsCalls[0], ["mkdir", "logs", "/parent"])
+    assert.deepEqual(gfsCalls[1], ["forward", { fid: "fid_7", name: "doc.pdf", size: 1024 }, "/dest", "copy.pdf"])
+
+    // clearCache removes fresh temp files via force=true
+    const cacheDir = Path.join(tempRoot, "cache")
+    await mkdir(cacheDir, { recursive: true })
+    const freshFile = Path.join(cacheDir, "fresh.tmp")
+    await writeFile(freshFile, "data")
+    await proj.handle.clearCache()
+    await assert.rejects(() => access(freshFile))
+
+    // setReaction / delReaction throw structured capability error when missing
+    await assert.rejects(
+      () => proj.handle.setReaction({ type: "group", id: "1001", seq: 1, eid: "66" }),
+      err => err.code === "UNSUPPORTED_CAPABILITY" && err.capability === "setReaction",
+    )
+    await assert.rejects(
+      () => proj.handle.delReaction({ type: "group", id: "1001", seq: 1, eid: "66" }),
+      err => err.code === "UNSUPPORTED_CAPABILITY" && err.capability === "delReaction",
+    )
+  } finally {
+    await proj.stop()
+  }
+})
+
+test("Philia-Impl-ICQQ handles bounded recursive forwards, safe extend summaries, markdown fallback, and button reverse-mapping", async t => {
+  const { dataSock, mgrSock } = await makeTempSockets(t)
+  const mock = new MockIcqqClient()
+  mock.getForwardMsg = async id => {
+    if (id === "cycle_a") {
+      return [
+        {
+          nickname: "Alice",
+          time: 10,
+          message: [{ type: "forward", id: "cycle_a" }],
+        },
+      ]
+    }
+    return [{ nickname: "Bob", time: 20, message: [{ type: "text", text: `inner-${id}` }] }]
+  }
+  mock.pickGroup = gid => ({
+    info: { group_id: gid, group_name: "G", shutup_time_whole: 0 },
+    getAvatarUrl: () => "https://example.com/g.png",
+    makeForwardMsg: async nodes => ({ type: "multimsg", nodes }),
+    sendMsg: async msgs => ({ message_id: "m_ok", time: 1, msgs }),
+  })
+
+  const makeProj = async extra => {
+    const p = new Project(
+      {
+        id: "icqq-rich",
+        name: "ICQQ",
+        uin: 223344,
+        philia: { name: "Philia", type: "Socket", role: "Server", path: dataSock },
+        manager: {
+          logger: { max_lines: 50 },
+          philia: { name: "Manager", type: "Socket", role: "Server", path: mgrSock },
+        },
+        ...extra,
+      },
+      mock,
+    )
+    return p
+  }
+
+  const projDefault = await makeProj({})
+  try {
+    const { Message } = await import("../lib/convert/index.js")
+
+    // Safe summaries instead of [object Object]
+    assert.equal(
+      Message.formatExtendSummary("json", { data: JSON.stringify({ prompt: "分享卡片" }) }),
+      "[JSON: 分享卡片]",
+    )
+    assert.equal(
+      Message.formatExtendSummary("xml", { data: '<msg brief="[链接]" />' }),
+      "[XML: [链接]]",
+    )
+    assert.equal(
+      Message.formatExtendSummary("node", { nickname: "U", message: ["a", "b"] }),
+      "[转发节点: U(2)]",
+    )
+    assert.equal(Message.formatExtendSummary("poke", { id: 126 }), "[戳一戳: 126]")
+
+    // Default markdown falls back to plain text, button skipped
+    const convFallback = await new Message.PhiliaToICQQ(projDefault, "group", "1", [
+      { type: "text", data: "plain", markdown: "**bold**" },
+      { type: "button", data: [[{ text: "Open", link: "https://example.com" }]] },
+    ]).convert()
+    assert.deepEqual(convFallback.after, ["plain"])
+
+    // Cycle guard on forward id
+    const cyc = await projDefault.handle.getForwardMsg({ id: "cycle_a" })
+    assert.ok(Array.isArray(cyc))
+    const cycConv = await new Message.PhiliaToICQQ(projDefault, "group", "1", [
+      { type: "forward", data: "id", id: "cycle_a" },
+    ]).convert()
+    assert.equal(cycConv.after.length, 1)
+
+    // Depth limit on _getForwardMsg
+    const deep = await projDefault.handle._getForwardMsg("leaf", Message.MAX_FORWARD_DEPTH)
+    assert.match(deep[0].summary, /超过最大嵌套深度/)
+  } finally {
+    await projDefault.stop()
+  }
+
+  const { dataSock: dataSock2, mgrSock: mgrSock2 } = await makeTempSockets(t)
+  const projRich = new Project(
+    {
+      id: "icqq-rich-enabled",
+      name: "ICQQ",
+      uin: 223344,
+      allow_markdown: true,
+      allow_button: true,
+      philia: { name: "Philia", type: "Socket", role: "Server", path: dataSock2 },
+      manager: {
+        logger: { max_lines: 50 },
+        philia: { name: "Manager", type: "Socket", role: "Server", path: mgrSock2 },
+      },
+    },
+    mock,
+  )
+  try {
+    const { Message } = await import("../lib/convert/index.js")
+    const convEnabled = await new Message.PhiliaToICQQ(projRich, "group", "1", [
+      { type: "text", data: "plain", markdown: "**bold**" },
+      {
+        type: "button",
+        data: [
+          [
+            { text: "Open", link: "https://example.com" },
+            { text: "Run", callback: "cb_1", permission: "admin" },
+          ],
+        ],
+      },
+    ]).convert()
+    assert.deepEqual(convEnabled.after[0], { type: "markdown", content: "**bold**" })
+    assert.equal(convEnabled.after[1].type, "button")
+    assert.equal(convEnabled.after[1].content.rows[0].buttons[0].action.type, 0)
+    assert.equal(convEnabled.after[1].content.rows[0].buttons[1].action.type, 1)
+    assert.equal(convEnabled.after[1].content.rows[0].buttons[1].action.permission.type, 1)
+  } finally {
+    await projRich.stop()
+  }
+})
+
+test("Philia-Impl-ICQQ validates data_dir, exports/imports SHA-256 session bundle, applies protocol_preset, and warns on QSign version mismatch", async t => {
+  const { dataSock, mgrSock } = await makeTempSockets(t)
+  const { writeFile, readFile, stat } = await import("node:fs/promises")
+  const { resolveSafeDataDir, probeSignEndpoints } = await import("../lib/impl.js")
+
+  const srcDir = await mkdtemp(Path.join(tmpdir(), "philia-session-src-"))
+  const dstDir = await mkdtemp(Path.join(tmpdir(), "philia-session-dst-"))
+  t.after(async () => {
+    await rm(srcDir, { recursive: true, force: true })
+    await rm(dstDir, { recursive: true, force: true })
+  })
+
+  // Relative traversal is rejected
+  assert.throws(() => resolveSafeDataDir(123456, "../../etc/passwd"), /越界路径/)
+  assert.equal(resolveSafeDataDir(123456, ""), Path.join("Data", "123456"))
+
+  await writeFile(Path.join(srcDir, "device.json"), '{"imei":"test"}')
+  await writeFile(Path.join(srcDir, "123456_token"), "tok")
+  await writeFile(Path.join(srcDir, "qimei.json"), '{"q":"1"}')
+
+  const schema = toPlainJsonSchema(Project.getConfigSchema("ICQQ"))
+  assert.equal(schema.properties.session_bundle_base64["x-philia"].secret, true)
+  assert.equal(schema.properties.protocol_preset.default, "custom")
+
+  const mock = new MockIcqqClient()
+  mock.apk = { id: "android", name: "QQ", ver: "9.0.90", version: "9.0.90" }
+  mock.config = {}
+
+  const proj = new Project(
+    {
+      id: "icqq-bundle",
+      name: "ICQQ",
+      uin: 123456,
+      data_dir: srcDir,
+      protocol_preset: "watch",
+      config: { ver: "9.9.99" },
+      philia: { name: "Philia", type: "Socket", role: "Server", path: dataSock },
+      manager: {
+        logger: { max_lines: 50 },
+        philia: { name: "Manager", type: "Socket", role: "Server", path: mgrSock },
+      },
+    },
+    mock,
+  )
+
+  try {
+    // Explicit config.ver overrides protocol_preset default
+    assert.equal(proj.config.config.ver, "9.9.99")
+    assert.equal(proj.config.config.platform, 3)
+
+    const bundlePath = Path.join(srcDir, "bundle.json")
+    const bundle = await proj.exportSessionBundle(bundlePath)
+    assert.equal(bundle.files.length, 3)
+    const bundleStat = await stat(bundlePath)
+    if (process.platform !== "win32") {
+      assert.equal(bundleStat.mode & 0o777, 0o600)
+    }
+
+    // Tampered bundle is rejected
+    const tampered = { ...bundle, manifestSha256: "0000" }
+    await assert.rejects(() => proj.importSessionBundle(tampered, dstDir), /manifestSha256/)
+
+    // Valid import writes files cleanly
+    const written = await proj.importSessionBundle(bundle, dstDir)
+    assert.equal(written.length, 3)
+    assert.equal(await readFile(Path.join(dstDir, "device.json"), "utf8"), '{"imei":"test"}')
+
+    // restoreSessionBundleIfNeeded restores from base64 when device.json is absent
+    const bootDir = await mkdtemp(Path.join(tmpdir(), "philia-session-boot-"))
+    t.after(() => rm(bootDir, { recursive: true, force: true }))
+    proj.dataDir = bootDir
+    proj.config.session_bundle_base64 = Buffer.from(JSON.stringify(bundle)).toString("base64")
+    const restored = await proj.restoreSessionBundleIfNeeded()
+    assert.equal(restored.length, 3)
+
+    // probeSignEndpoints parses optional JSON version info
+    const probe = await probeSignEndpoints(["https://qsign.example.com/sign"], 1000, async () => {
+      return new Response(JSON.stringify({ version: "8.9.93", protocol: "android" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    })
+    assert.equal(probe.selectedResult?.versionInfo?.version, "8.9.93")
+  } finally {
+    await proj.stop()
+  }
+})
+
+test("OutboundPacer enforces per-target serialization, jitter, global token bucket, backpressure, and selective timeout retry", async () => {
+  const { OutboundPacer, isTransientTimeoutError } = await import("../lib/pacer.js")
+
+  assert.equal(isTransientTimeoutError(new Error("ETIMEDOUT packet timeout")), true)
+  assert.equal(isTransientTimeoutError(new Error("已被禁言，无法发言")), false)
+  assert.equal(isTransientTimeoutError(new Error("触发风控限制")), false)
+
+  let fakeNow = 1000
+  const sleeps = []
+  const pacer = new OutboundPacer({
+    minIntervalMs: 100,
+    jitterRatio: 0.2,
+    maxQueueDepth: 2,
+    timeoutRetries: 2,
+    retryBaseDelayMs: 50,
+    now: () => fakeNow,
+    random: () => 0.5, // zero jitter offset -> exact 100ms
+    sleep: async ms => {
+      sleeps.push(ms)
+      fakeNow += ms
+    },
+  })
+
+  const order = []
+  const p1 = pacer.schedule("group:1", async () => {
+    order.push("start-1")
+    fakeNow += 10
+    order.push("end-1")
+    return 1
+  })
+  const p2 = pacer.schedule("group:1", async () => {
+    order.push("start-2")
+    return 2
+  })
+  await assert.rejects(
+    () => pacer.schedule("group:1", async () => 3),
+    err => err.code === "QUEUE_OVERFLOW",
+  )
+  assert.deepEqual(await Promise.all([p1, p2]), [1, 2])
+  assert.deepEqual(order, ["start-1", "end-1", "start-2"])
+  assert.ok(sleeps.includes(100))
+
+  // Retries transient timeout, succeeds on 2nd attempt
+  let attempts = 0
+  const res = await pacer.schedule("user:1", async () => {
+    attempts += 1
+    if (attempts === 1) throw new Error("socket timed out")
+    return "ok"
+  })
+  assert.equal(res, "ok")
+  assert.equal(attempts, 2)
+
+  // Never retries risk-control / mute errors
+  let muteAttempts = 0
+  await assert.rejects(
+    () =>
+      pacer.schedule("user:2", async () => {
+        muteAttempts += 1
+        throw new Error("你已被禁言")
+      }),
+    /禁言/,
+  )
+  assert.equal(muteAttempts, 1)
+})

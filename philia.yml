@@ -1,0 +1,5 @@
+# yaml-language-server: $schema=https://p.trss.me/schema/philia-manifest.schema.json
+name: ICQQ
+type: Impl
+description: 菲莉娅 ICQQ 实现端
+entry: ./lib/index.js

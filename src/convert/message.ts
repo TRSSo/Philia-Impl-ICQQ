@@ -37,6 +37,71 @@ export const ExtendArray: string[] = [
   "multimsg",
 ]
 
+export const MAX_FORWARD_DEPTH = 4
+
+export function formatExtendSummary(type: string, data: unknown): string {
+  if (data === null || data === undefined) return `[${type}]`
+  if (typeof data !== "object") return `[${type}: ${String(data)}]`
+  const rec = data as Record<string, unknown>
+  switch (type) {
+    case "json": {
+      const raw = rec.data
+      if (typeof raw === "string") {
+        try {
+          const parsed = JSON.parse(raw) as Record<string, unknown>
+          const prompt = parsed.prompt ?? parsed.meta?.toString()
+          if (typeof prompt === "string" && prompt.trim()) return `[JSON: ${prompt.trim()}]`
+          if (parsed.meta && typeof parsed.meta === "object") {
+            const firstMeta = Object.values(parsed.meta as Record<string, unknown>)[0] as
+              | Record<string, unknown>
+              | undefined
+            const title = firstMeta?.title ?? firstMeta?.desc ?? firstMeta?.tag
+            if (typeof title === "string" && title.trim()) return `[JSON: ${title.trim()}]`
+          }
+        } catch {
+          const snippet = raw.replace(/\s+/g, " ").trim().slice(0, 48)
+          if (snippet) return `[JSON: ${snippet}]`
+        }
+      }
+      return "[JSON卡片]"
+    }
+    case "xml": {
+      const raw = rec.data
+      if (typeof raw === "string") {
+        const brief = /brief="([^"]+)"/.exec(raw)?.[1]
+        if (brief) return `[XML: ${brief}]`
+        const title = /<title[^>]*>([^<]+)<\/title>/i.exec(raw)?.[1]
+        if (title) return `[XML: ${title}]`
+        const snippet = raw
+          .replace(/<[^>]+>/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 48)
+        if (snippet) return `[XML: ${snippet}]`
+      }
+      return "[XML卡片]"
+    }
+    case "node": {
+      const count = Array.isArray(rec.message) ? rec.message.length : undefined
+      const label = rec.nickname ?? rec.user_id ?? rec.id
+      if (label !== undefined) {
+        return count !== undefined ? `[转发节点: ${label}(${count})]` : `[转发节点: ${label}]`
+      }
+      return "[转发节点]"
+    }
+    case "poke": {
+      const id = rec.id ?? rec.qq
+      return id !== undefined ? `[戳一戳: ${id}]` : "[戳一戳]"
+    }
+    default: {
+      if (typeof rec.text === "string" && rec.text) return `[${type}: ${rec.text}]`
+      if (typeof rec.name === "string" && rec.name) return `[${type}: ${rec.name}]`
+      if (typeof rec.id === "string" || typeof rec.id === "number") return `[${type}: ${rec.id}]`
+      return `[${type}]`
+    }
+  }
+}
+
 /** 消息转换器 */
 export class ICQQtoPhilia {
   /** 转换前的消息 */
@@ -71,7 +136,7 @@ export class ICQQtoPhilia {
 
   extend(data: MessageExtend) {
     this.after.push({ type: "extend", extend: `ICQQ.${data.type}`, data })
-    this.summary += `[${data.type}: ${data}]`
+    this.summary += formatExtendSummary(data.type, data)
   }
 
   _text(text: any, markdown?: string) {
@@ -226,20 +291,30 @@ export class PhiliaToICQQ {
   after: (string | icqq.MessageElem)[] = []
   summary = ""
   file_id?: string[]
+  depth: number
+  visited: Set<string>
 
   constructor(
     public impl: Impl,
     public scene: Philia.Event.Message["scene"],
     public id: (Philia.Contact.User | Philia.Contact.Group)["id"],
     message: Philia.Message.Message,
+    depth = 0,
+    visited: Set<string> = new Set(),
   ) {
     this.before = Array.isArray(message) ? message : [message]
+    this.depth = depth
+    this.visited = visited
   }
 
   async convert() {
     for (const i of this.before) {
-      if (typeof i === "object" && typeof this[i.type] === "function")
-        await this[i.type](i as never)
+      if (
+        typeof i === "object" &&
+        i !== null &&
+        typeof (this as unknown as Record<string, unknown>)[i.type] === "function"
+      )
+        await (this as unknown as Record<string, (seg: unknown) => unknown>)[i.type](i)
       else this._text(i)
     }
     return this
@@ -253,7 +328,23 @@ export class PhiliaToICQQ {
   }
 
   text(ms: Philia.Message.Text) {
+    if (ms.markdown && this.impl.config.allow_markdown) {
+      this.after.push({ type: "markdown", content: ms.markdown } as icqqMsg.MarkdownElem)
+      this.summary += `[Markdown: ${ms.markdown}]`
+      return
+    }
     this._text(ms.data)
+  }
+
+  markdown(ms: { type: "markdown"; markdown?: string; data?: string; content?: string }) {
+    const content = ms.markdown ?? ms.content ?? ms.data ?? ""
+    if (!content.length) return
+    if (this.impl.config.allow_markdown) {
+      this.after.push({ type: "markdown", content } as icqqMsg.MarkdownElem)
+      this.summary += `[Markdown: ${content}]`
+      return
+    }
+    this._text(ms.data ?? content)
   }
 
   mention(ms: Philia.Message.Mention) {
@@ -283,12 +374,12 @@ export class PhiliaToICQQ {
     const extend = ms.extend.replace("ICQQ.", "") as MessageExtend["type"]
     if (ExtendArray.includes(extend)) {
       this.after.push(ms.data as icqq.MessageElem)
-      this.summary += `[${(ms.data as { type: string }).type}: ${ms.data}]`
+      this.summary += formatExtendSummary(extend, ms.data)
     }
   }
 
   platform(ms: Philia.Message.Platform) {
-    this.summary += `[${ms.list}(${ms.mode}) 平台消息: ${ms.data}]`
+    this.summary += `[${ms.list}(${ms.mode}) 平台消息: ${String(ms.data)}]`
     if (modeMatch(ms, "ICQQ"))
       if (Array.isArray(ms.data)) this.after.push(...(ms.data as icqq.MessageElem[]))
       else this.after.push(ms.data as icqq.MessageElem)
@@ -317,13 +408,13 @@ export class PhiliaToICQQ {
     this.summary += ms.summary ?? `[文件: ${ms.name}]`
   }
 
-  image(ms: Philia.Message.Image) {
-    this._file("image", ms)
+  async image(ms: Philia.Message.Image) {
+    await this._file("image", ms)
     this.summary += ms.summary ?? `[图片: ${ms.name}]`
   }
 
-  voice(ms: Philia.Message.Voice) {
-    this._file("record", ms)
+  async voice(ms: Philia.Message.Voice) {
+    await this._file("record", ms)
     this.summary += ms.summary ?? `[语音: ${ms.name}]`
   }
 
@@ -336,10 +427,134 @@ export class PhiliaToICQQ {
     this.summary += ms.summary ?? `[音频: ${ms.name}]`
   }
 
-  video(ms: Philia.Message.File) {
-    this._file("video", ms)
+  async video(ms: Philia.Message.File) {
+    await this._file("video", ms)
     this.summary += ms.summary ?? `[视频: ${ms.name}]`
   }
 
-  button() {}
+  async forward(ms: {
+    type: "forward"
+    data?: "id" | "nodes"
+    id?: string
+    nodes?: Philia.Message.Forward[]
+  }) {
+    if (this.depth >= MAX_FORWARD_DEPTH) {
+      this._text("[合并转发: 超过最大嵌套深度]")
+      return
+    }
+    if (ms.data === "id" && ms.id) {
+      if (this.visited.has(ms.id)) {
+        this._text(`[合并转发: 循环引用(${ms.id})]`)
+        return
+      }
+      const nextVisited = new Set(this.visited)
+      nextVisited.add(ms.id)
+      const nodes = await this.impl.handle._getForwardMsg(ms.id, this.depth + 1, nextVisited)
+      const forwardables: icqq.Forwardable[] = []
+      for (const node of nodes) {
+        const converted = await new PhiliaToICQQ(
+          this.impl,
+          this.scene,
+          this.id,
+          node.message,
+          this.depth + 1,
+          nextVisited,
+        ).convert()
+        if (!converted.after.length) continue
+        forwardables.push({
+          user_id: Number(node.user?.id) || 80000000,
+          nickname: node.user?.name || "匿名消息",
+          message: converted.after,
+          time: node.time,
+        })
+      }
+      if (forwardables.length) {
+        const built = await (this.scene === "user"
+          ? this.impl.client.pickUser(+this.id).makeForwardMsg(forwardables)
+          : this.impl.client.pickGroup(+this.id).makeForwardMsg(forwardables))
+        this.after.push(built as icqq.MessageElem)
+      }
+      this.summary += `[合并转发: ${ms.id}]`
+      return
+    }
+    if (ms.data === "nodes" && Array.isArray(ms.nodes)) {
+      const forwardables: icqq.Forwardable[] = []
+      for (const node of ms.nodes) {
+        const converted = await new PhiliaToICQQ(
+          this.impl,
+          this.scene,
+          this.id,
+          node.message,
+          this.depth + 1,
+          new Set(this.visited),
+        ).convert()
+        if (!converted.after.length) continue
+        forwardables.push({
+          user_id: Number(node.user?.id) || 80000000,
+          nickname: node.user?.name || "匿名消息",
+          message: converted.after,
+          time: node.time,
+        })
+      }
+      if (forwardables.length) {
+        const built = await (this.scene === "user"
+          ? this.impl.client.pickUser(+this.id).makeForwardMsg(forwardables)
+          : this.impl.client.pickGroup(+this.id).makeForwardMsg(forwardables))
+        this.after.push(built as icqq.MessageElem)
+      }
+      this.summary += `[合并转发: ${forwardables.length}条]`
+    }
+  }
+
+  _reverseButton(btn: Philia.Message.ButtonType): icqqMsg.Button {
+    let type = 2
+    let data = ""
+    let enter = false
+    if ("link" in btn && typeof btn.link === "string") {
+      type = 0
+      data = btn.link
+    } else if ("callback" in btn && typeof btn.callback === "string") {
+      type = 1
+      data = btn.callback
+    } else if ("input" in btn && typeof btn.input === "string") {
+      type = 2
+      data = btn.input
+      enter = Boolean(btn.send)
+    }
+
+    const permission =
+      btn.permission === "admin"
+        ? { type: 1 }
+        : Array.isArray(btn.permission)
+          ? { type: 0, specify_user_ids: btn.permission }
+          : typeof btn.permission === "string"
+            ? { type: 0, specify_user_ids: [btn.permission] }
+            : { type: 2 }
+
+    return {
+      render_data: {
+        label: btn.text,
+        visited_label: btn.clicked_text ?? btn.text,
+        style: 1,
+      },
+      action: {
+        type,
+        data,
+        enter,
+        permission,
+      },
+    } as unknown as icqqMsg.Button
+  }
+
+  button(ms: Philia.Message.Button) {
+    if (!this.impl.config.allow_button && !this.impl.config.allow_markdown) return
+    const rows = (Array.isArray(ms.data) ? ms.data : []).map(row => ({
+      buttons: row.map(this._reverseButton.bind(this)),
+    }))
+    this.after.push({
+      type: "button",
+      content: { rows },
+    } as unknown as icqqMsg.ButtonElem)
+    this.summary += "[按钮]"
+  }
 }
