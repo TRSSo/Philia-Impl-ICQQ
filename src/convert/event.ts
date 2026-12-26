@@ -74,7 +74,10 @@ export default class ICQQtoPhilia implements EventMap {
     )
   }
 
-  private triggerRelogin() {
+  private async triggerRelogin() {
+    await this.impl
+      .selectSignEndpoint()
+      .catch(err => this.impl.logger.warn("重连前探测签名端点失败", err))
     const password =
       typeof this.impl.config.passwd === "string" && this.impl.config.passwd.length > 0
         ? this.impl.config.passwd
@@ -549,7 +552,7 @@ ${event.url}`,
     })
     this.reloginTimer = setTimeout(() => {
       this.reloginTimer = undefined
-      void this.triggerRelogin()
+      void this.triggerRelogin().catch(err => this.impl.logger.error("自动重连失败", err))
     }, backoffMs)
     this.reloginTimer.unref?.()
     return undefined

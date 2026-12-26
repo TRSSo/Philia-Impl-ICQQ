@@ -62,7 +62,8 @@ export async function probeSignEndpoints(
           },
         })
         const latencyMs = Math.max(0, Math.round(performance.now() - start))
-        return { url, latencyMs, status: res.status, ok: res.ok }
+        const ok = res.status < 500 && res.status !== 401 && res.status !== 403
+        return { url, latencyMs, status: res.status, ok }
       } catch (err) {
         const latencyMs = Math.max(0, Math.round(performance.now() - start))
         return {
@@ -75,7 +76,14 @@ export async function probeSignEndpoints(
     }),
   )
 
-  const healthy = results.filter(r => r.ok).sort((a, b) => a.latencyMs - b.latencyMs)
+  const healthy = results
+    .filter(r => r.ok)
+    .sort((a, b) => {
+      const aIs2xx = a.status !== undefined && a.status >= 200 && a.status < 300 ? 0 : 1
+      const bIs2xx = b.status !== undefined && b.status >= 200 && b.status < 300 ? 0 : 1
+      if (aIs2xx !== bIs2xx) return aIs2xx - bIs2xx
+      return a.latencyMs - b.latencyMs
+    })
   return {
     selected: healthy[0]?.url,
     results,
@@ -249,6 +257,7 @@ export class Project extends Common.Project {
           description: "登录前并发探测并自动选择延迟最低的可用签名端点",
           "x-philia": {
             title: "QSign 备用签名地址列表",
+            widget: "tags",
             skipInWizard: true,
             group: "账号与登录",
             order: 13,
