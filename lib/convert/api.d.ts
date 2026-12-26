@@ -41,7 +41,7 @@ export default class ICQQtoPhilia implements IAPI {
 	getMsg({ id }: API.Req<"getMsg">): Promise<Event.GroupMessage | Event.UserMessage>;
 	delMsg({ id }: API.Req<"delMsg">): Promise<void>;
 	sendMsgForward({ scene, id, mid }: API.Req<"sendMsgForward">): Promise<Message.RSendMsg>;
-	getFile({ id }: API.Req<"getFile">): Message.URLFile;
+	getFile({ id }: API.Req<"getFile">): Promise<Message.URLFile>;
 	getChatHistory({ type, id, count, newer }: API.Req<"getChatHistory">): Promise<(Event.GroupMessage | Event.UserMessage)[]>;
 	getUserList({ refresh }?: API.Req<"getUserList">): Promise<string[]>;
 	getUserArray({ refresh }?: API.Req<"getUserArray">): Promise<Contact.User[]>;

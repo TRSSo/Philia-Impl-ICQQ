@@ -14,21 +14,26 @@ export default class ICQQtoPhilia implements EventMap {
 	/** 可在测试中调小轮询间隔与最大轮询次数 */
 	pollIntervalMs: number;
 	maxQrPolls: number;
+	reloginAttempt: number;
+	private reloginTimer?;
 	private activeLoginNotices;
 	private qrPollAbort?;
 	constructor(impl: Impl);
 	private trackLoginNotice;
+	clearReloginTimer(): void;
 	clearLoginNotices(reason?: string): void;
 	dispose(reason?: string): void;
+	private isTerminalOffline;
 	private triggerRelogin;
 	"system.login.qrcode"(event: EventParam<"system.login.qrcode">): Promise<void>;
 	handleLoginDevice(choiceRaw: string): Promise<"已发送短信验证码" | "正在继续登录">;
 	"system.login.slider"(event: EventParam<"system.login.slider">): void;
+	private publishManualSliderFallback;
 	handleLoginSlider(event: EventParam<"system.login.slider">, msg: string): Promise<void>;
 	"system.login.device"(event: EventParam<"system.login.device">): void;
 	"system.login.auth"(event: EventParam<"system.login.auth">): void;
 	"system.login.error"(event: EventParam<"system.login.error">): void;
-	"system.offline"(event: EventParam<"system.offline">): Promise<unknown>;
+	"system.offline"(event: EventParam<"system.offline">): Promise<unknown> | undefined;
 	"system.online"(): Promise<PromiseSettledResult<void>[] | import("../../../../lib/connect/socket/server.js").Server | import("../../../../lib/connect/websocket/server.js").Server>;
 	PrivateMessage(data: icqq.PrivateMessage): Promise<Philia.Event.UserMessage>;
 	"message.private"(event: EventParam<"message.private">): Promise<void>;
